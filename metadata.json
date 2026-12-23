@@ -1,0 +1,6 @@
+{
+  "name": "Cinder",
+  "description": "Zero-trace privacy Android browser with built-in meta-search, ad & tracker blocking, DNS over HTTPS, SOCKS5/HTTP proxy & VPN routing, and open media/document sniffer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

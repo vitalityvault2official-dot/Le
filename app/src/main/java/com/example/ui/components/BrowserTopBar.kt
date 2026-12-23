@@ -1,0 +1,347 @@
+package com.example.ui.components
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.NoEncryption
+import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.RouteStatus
+import com.example.ui.theme.AmberSignal
+import com.example.ui.theme.CyberMint
+import com.example.ui.theme.EmberCoral
+import com.example.ui.theme.EmberCoralDim
+import com.example.ui.theme.IceCyan
+import com.example.ui.theme.IceCyanDim
+import com.example.ui.theme.SlateContainer
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.VioletTor
+
+@Composable
+fun BrowserTopBar(
+    addressText: String,
+    isHomeVisible: Boolean,
+    isSecureHttps: Boolean,
+    isLoading: Boolean,
+    loadProgress: Float,
+    routeStatus: RouteStatus,
+    mediaCount: Int,
+    onAddressChange: (String) -> Unit,
+    onSubmit: (String) -> Unit,
+    onNetworkDotClick: () -> Unit,
+    onMediaBadgeClick: () -> Unit,
+    onBurnClick: () -> Unit,
+) {
+    val focusManager = LocalFocusManager.current
+    var isFocused by remember { mutableStateOf(false) }
+
+    val statusDotColor by animateColorAsState(
+        targetValue = when (routeStatus) {
+            RouteStatus.VPN, RouteStatus.PROXY_AND_VPN -> CyberMint
+            RouteStatus.PROXY -> VioletTor
+            RouteStatus.DIRECT -> AmberSignal
+        },
+        label = "statusDotColor",
+    )
+
+    val pulseTransition = rememberInfiniteTransition(label = "routePulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pulseAlpha",
+    )
+
+    val borderColor by animateColorAsState(
+        targetValue = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        label = "urlBorderColor",
+    )
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding(),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            ) {
+                // VPN / Proxy Status Indicator Dot (48dp touch target)
+                val statusDescription = when (routeStatus) {
+                    RouteStatus.PROXY_AND_VPN -> "VPN and custom proxy active"
+                    RouteStatus.PROXY -> "Custom proxy active"
+                    RouteStatus.VPN -> "VPN tunnel active"
+                    RouteStatus.DIRECT -> "Direct routing with DoH"
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onNetworkDotClick)
+                        .semantics { contentDescription = statusDescription }
+                        .testTag("network_status_dot"),
+                ) {
+                    // Subtle outer halo
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .alpha(if (routeStatus == RouteStatus.DIRECT) 0.16f else pulseAlpha * 0.28f)
+                            .background(statusDotColor, CircleShape),
+                    )
+                    // Core crisp indicator dot
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .background(statusDotColor, CircleShape),
+                    )
+                }
+
+                // URL / Meta-Search Input Pill
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = SlateContainer,
+                    border = BorderStroke(1.dp, borderColor),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp),
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                isHomeVisible || isFocused -> Icons.Rounded.Search
+                                isSecureHttps -> Icons.Outlined.Lock
+                                else -> Icons.Outlined.NoEncryption
+                            },
+                            contentDescription = null,
+                            tint = when {
+                                isHomeVisible || isFocused -> TextMuted
+                                isSecureHttps -> CyberMint
+                                else -> EmberCoral
+                            },
+                            modifier = Modifier.size(16.dp),
+                        )
+
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (addressText.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.search_hint),
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        color = TextMuted,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = addressText,
+                                onValueChange = onAddressChange,
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.labelLarge.copy(
+                                    color = TextPrimary,
+                                    fontSize = 13.sp,
+                                ),
+                                cursorBrush = SolidColor(CyberMint),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Go,
+                                    autoCorrectEnabled = false,
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onGo = {
+                                        focusManager.clearFocus()
+                                        onSubmit(addressText)
+                                    },
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { isFocused = it.isFocused }
+                                    .testTag("url_search_input"),
+                            )
+                        }
+
+                        if (addressText.isNotEmpty() && isFocused) {
+                            IconButton(
+                                onClick = { onAddressChange("") },
+                                modifier = Modifier.testTag("clear_url_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Clear address",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(2.dp))
+
+                // Detected Media Downloads Badge Button
+                IconButton(
+                    onClick = onMediaBadgeClick,
+                    modifier = Modifier.testTag("media_badge_button"),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(
+                                    if (mediaCount > 0) IceCyanDim else SlateContainer,
+                                    RoundedCornerShape(10.dp),
+                                ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Download,
+                                contentDescription = stringResource(R.string.detected_media),
+                                tint = if (mediaCount > 0) IceCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        if (mediaCount > 0) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 5.dp, y = (-4).dp)
+                                    .height(17.dp)
+                                    .clip(CircleShape)
+                                    .background(IceCyan)
+                                    .padding(horizontal = 4.dp),
+                            ) {
+                                Text(
+                                    text = if (mediaCount > 99) "99+" else mediaCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = MaterialTheme.colorScheme.background,
+                                        fontSize = 9.sp,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Burn / Wipe Session (Fire) Button
+                IconButton(
+                    onClick = {
+                        focusManager.clearFocus()
+                        onBurnClick()
+                    },
+                    modifier = Modifier.testTag("burn_session_button"),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(EmberCoralDim, RoundedCornerShape(10.dp)),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.LocalFireDepartment,
+                            contentDescription = stringResource(R.string.burn_session),
+                            tint = EmberCoral,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+
+            // Ultra-thin loading progress bar / hairline divider
+            if (isLoading) {
+                LinearProgressIndicator(
+                    progress = { loadProgress.coerceIn(0.05f, 1f) },
+                    color = CyberMint,
+                    trackColor = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant),
+                )
+            }
+        }
+    }
+}
