@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -34,6 +35,7 @@ data class BrowserUiState(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isAdBlockEnabled: Boolean = true,
+    val isSafeModeEnabled: Boolean = false,
     val isJavaScriptEnabled: Boolean = true,
     val blockedCount: Long = 0L,
     val dohProvider: DohProvider = DohProvider.CLOUDFLARE,
@@ -47,6 +49,7 @@ data class BrowserUiState(
     val showNetworkDrawer: Boolean = false,
     val isBurning: Boolean = false,
     val isSearching: Boolean = false,
+    val isLoadingMoreResults: Boolean = false,
     val burnCount: Int = 0,
 ) {
     val routeStatus: RouteStatus
@@ -56,6 +59,9 @@ data class BrowserUiState(
             isVpnActive -> RouteStatus.VPN
             else -> RouteStatus.DIRECT
         }
+
+    val isDohActive: Boolean
+        get() = dohProvider != DohProvider.SYSTEM
 
     val routeBadge: String
         get() = when (routeStatus) {
@@ -69,6 +75,7 @@ data class BrowserUiState(
 sealed class BrowserCommand {
     data class LoadUrl(val url: String, val headers: Map<String, String>) : BrowserCommand()
     data class LoadHtml(val baseUrl: String, val html: String) : BrowserCommand()
+    data class EvaluateJs(val script: String) : BrowserCommand()
     data object GoBack : BrowserCommand()
     data object GoForward : BrowserCommand()
     data object Reload : BrowserCommand()
@@ -80,7 +87,8 @@ sealed class BrowserCommand {
 
 /**
  * Ephemeral in-memory ViewModel for Cinder.
- * Strictly persists zero browsing history, queries, cookies, or preferences to disk.
+ * Keeps a consistent session User-Agent for CAPTCHA compatibility and wipes
+ * all browsing state, cookies, cache, storage, and search cursors on Burn/Exit.
  */
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -101,10 +109,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     val detectedMedia: StateFlow<List<DetectedMediaItem>> = mediaSniffer.items
 
-    private val _commands = MutableSharedFlow<BrowserCommand>(extraBufferCapacity = 16)
+    private val _commands = MutableSharedFlow<BrowserCommand>(extraBufferCapacity = 24)
     val commands: SharedFlow<BrowserCommand> = _commands.asSharedFlow()
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 10)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     private var activeWebView: WebView? = null
@@ -146,6 +154,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 pageTitle = "Cinder",
                 isLoading = false,
                 isSearching = false,
+                isLoadingMoreResults = false,
                 loadProgress = 0f,
                 isSecureHttps = true,
             )
@@ -158,6 +167,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             state.copy(
                 isHomeVisible = false,
                 isSearching = false,
+                isLoadingMoreResults = false,
                 addressText = url,
                 currentUrl = url,
                 isSecureHttps = url.startsWith("https://", ignoreCase = true),
@@ -179,6 +189,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isHomeVisible = false,
                 isSearching = true,
                 isLoading = true,
+                isLoadingMoreResults = false,
                 loadProgress = 0.18f,
                 addressText = query,
                 currentUrl = searchUrl,
@@ -200,6 +211,36 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { state ->
                 state.copy(
                     isSearching = false,
+                    isLoading = false,
+                    loadProgress = 1f,
+                )
+            }
+        }
+    }
+
+    private fun loadMoreSearchResults() {
+        if (_uiState.value.isLoadingMoreResults) return
+        _uiState.update { it.copy(isLoadingMoreResults = true, isLoading = true, loadProgress = 0.4f) }
+
+        viewModelScope.launch {
+            val delta = metaSearchEngine.loadNextPage()
+            val newCardsHtml = metaSearchEngine.renderResultCardsHtml(delta.newResults)
+            val newChipsHtml = metaSearchEngine.renderStatusChipsHtml(
+                delta.engineStatuses,
+                delta.totalResults,
+                delta.pageLoaded,
+            )
+
+            // Append in-place without jumping scroll position
+            val jsCards = JSONObject.quote(newCardsHtml)
+            val jsChips = JSONObject.quote(newChipsHtml)
+            val jsHasMore = if (delta.hasMore) "true" else "false"
+            val script = "if (window.__cinderAppendResults) { window.__cinderAppendResults($jsCards, $jsChips, $jsHasMore); }"
+            _commands.tryEmit(BrowserCommand.EvaluateJs(script))
+
+            _uiState.update {
+                it.copy(
+                    isLoadingMoreResults = false,
                     isLoading = false,
                     loadProgress = 1f,
                 )
@@ -257,6 +298,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 goHome()
                 true
             }
+            url.equals(MetaSearchEngine.INTERNAL_SEARCH_MORE_URL, ignoreCase = true) -> {
+                loadMoreSearchResults()
+                true
+            }
             url.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX) -> {
                 submitInput(url)
                 true
@@ -285,7 +330,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (state.isHomeVisible) return
         if (state.isLoading) {
             _commands.tryEmit(BrowserCommand.StopLoading)
-            _uiState.update { it.copy(isLoading = false, loadProgress = 0f) }
+            _uiState.update { it.copy(isLoading = false, isLoadingMoreResults = false, loadProgress = 0f) }
         } else if (state.currentUrl.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)) {
             submitInput(state.addressText)
         } else {
@@ -301,11 +346,35 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun toggleSafeMode() {
+        val next = !_uiState.value.isSafeModeEnabled
+        _uiState.update { it.copy(isSafeModeEnabled = next) }
+
+        val state = _uiState.value
+        if (!state.isHomeVisible &&
+            !state.currentUrl.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)
+        ) {
+            if (next) {
+                _commands.tryEmit(BrowserCommand.EvaluateJs(SafeModeScripts.CLEANER_JS))
+                _messages.tryEmit("Safe View ON — banners, popups & overlays stripped")
+            } else {
+                _commands.tryEmit(BrowserCommand.Reload)
+                _messages.tryEmit("Safe View OFF — loading original page")
+            }
+        } else {
+            _messages.tryEmit(
+                if (next) "Safe View armed for browsed pages" else "Safe View disabled",
+            )
+        }
+    }
+
     fun toggleJavaScript() {
         val next = !_uiState.value.isJavaScriptEnabled
         _uiState.update { it.copy(isJavaScriptEnabled = next) }
         _commands.tryEmit(BrowserCommand.UpdateJavaScript(next))
-        _messages.tryEmit(if (next) "JavaScript enabled" else "JavaScript disabled (hardened)")
+        _messages.tryEmit(
+            if (next) "JavaScript enabled (CAPTCHA compatible)" else "JavaScript disabled",
+        )
     }
 
     fun setDohProvider(provider: DohProvider) {
@@ -341,7 +410,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         proxyManager.clearProxy {
             viewModelScope.launch {
                 _uiState.update { it.copy(proxySettings = proxyManager.proxySettings) }
-                _messages.tryEmit("Returned to direct routing")
+                _messages.tryEmit("Returned to direct DoH routing")
             }
         }
     }
@@ -355,7 +424,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         _commands.tryEmit(BrowserCommand.UpdateUserAgent(next.value))
-        _messages.tryEmit("User-Agent rotated → ${next.label}")
+        _messages.tryEmit("User-Agent switched → ${next.label}")
     }
 
     fun launchWireGuard() {
@@ -402,9 +471,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     /**
      * Burn / Wipe Session:
-     * Immediately flushes RAM cache, cookies, WebStorage, form data,
-     * AdBlock counters, detected media list, rotates User-Agent,
-     * and resets WebView back to zero-trace Home.
+     * Immediately flushes RAM cache, session cookies, WebStorage, IndexedDB,
+     * form data, AdBlock counters, search pagination cursors, and resets WebView.
      */
     fun burnSession() {
         viewModelScope.launch {
@@ -418,9 +486,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             _commands.tryEmit(BrowserCommand.WipeWebView)
             mediaSniffer.clear()
+            metaSearchEngine.clearSession()
             AdBlockEngine.resetCounter()
             proxyManager.wipeSession()
-            val newUa = proxyManager.currentUserAgent
+            val resetUa = proxyManager.currentUserAgent
+            _commands.tryEmit(BrowserCommand.UpdateUserAgent(resetUa.value))
 
             delay(380L)
 
@@ -432,18 +502,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     pageTitle = "Cinder",
                     isLoading = false,
                     isSearching = false,
+                    isLoadingMoreResults = false,
                     loadProgress = 0f,
                     isSecureHttps = true,
                     canGoBack = false,
                     canGoForward = false,
+                    isSafeModeEnabled = false,
                     blockedCount = 0L,
-                    userAgentLabel = newUa.label,
-                    userAgentValue = newUa.value,
+                    userAgentLabel = resetUa.label,
+                    userAgentValue = resetUa.value,
                     isBurning = false,
                     burnCount = state.burnCount + 1,
                 )
             }
-            _messages.tryEmit("Zero-trace wipe complete — RAM, cookies & storage burned")
+            _messages.tryEmit("Zero-trace wipe complete — cookies, cache & storage burned")
         }
     }
 }

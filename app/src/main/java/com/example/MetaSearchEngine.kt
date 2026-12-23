@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.Request
 import org.jsoup.Jsoup
 import java.net.URI
@@ -19,10 +20,21 @@ data class MetaSearchResult(
     val sources: List<String>,
 )
 
+data class MetaSearchPageDelta(
+    val query: String,
+    val pageLoaded: Int,
+    val newResults: List<MetaSearchResult>,
+    val totalResults: Int,
+    val hasMore: Boolean,
+    val engineStatuses: Map<String, String>,
+)
+
 data class MetaSearchResponse(
     val query: String,
     val results: List<MetaSearchResult>,
     val engineStatuses: Map<String, String>,
+    val page: Int = 1,
+    val hasMore: Boolean = true,
 )
 
 sealed class NavigationTarget {
@@ -32,15 +44,17 @@ sealed class NavigationTarget {
 }
 
 /**
- * Privacy-respecting meta-search aggregator querying DuckDuckGo HTML/Lite
- * and Mojeek via OkHttp (DoH / Proxy aware) with zero tracking cookies.
- * Parses results with Jsoup and renders an ultra-fast, ad-free dark HTML page.
+ * Privacy-respecting meta-search aggregator with true multi-page pagination
+ * and infinite scroll support. Combines DuckDuckGo HTML/Lite (with hidden
+ * form pagination cursors) and Mojeek (offset pagination) via OkHttp DoH/Proxy
+ * with zero tracking cookies, deduplicating globally across all fetched pages.
  */
 class MetaSearchEngine(private val proxyManager: ProxyManager) {
 
     companion object {
         const val INTERNAL_HOME_URL = "cinder://home"
         const val INTERNAL_SEARCH_PREFIX = "cinder://search?q="
+        const val INTERNAL_SEARCH_MORE_URL = "cinder://search-more"
 
         private val DOMAIN_REGEX = Regex(
             pattern = "^([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}(:\\d{1,5})?(/.*)?$",
@@ -78,17 +92,86 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
         }
     }
 
-    suspend fun search(query: String): MetaSearchResponse = withContext(Dispatchers.IO) {
+    // In-memory pagination cursor state for the current active query (wiped on Burn)
+    @Volatile
+    private var activeQuery: String = ""
+    @Volatile
+    private var currentPage: Int = 0
+    @Volatile
+    private var ddgNextFormParams: Map<String, String> = emptyMap()
+    @Volatile
+    private var ddgHasNext: Boolean = true
+    @Volatile
+    private var mojeekHasNext: Boolean = true
+
+    private val seenKeys = LinkedHashSet<String>()
+    private val accumulatedResults = mutableListOf<MetaSearchResult>()
+    private val lastEngineStatuses = linkedMapOf<String, String>()
+
+    fun clearSession() {
+        synchronized(this) {
+            activeQuery = ""
+            currentPage = 0
+            ddgNextFormParams = emptyMap()
+            ddgHasNext = true
+            mojeekHasNext = true
+            seenKeys.clear()
+            accumulatedResults.clear()
+            lastEngineStatuses.clear()
+        }
+    }
+
+    /** Executes page 1 of a fresh meta-search query and returns the full response. */
+    suspend fun search(query: String): MetaSearchResponse {
         val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty()) {
-            return@withContext MetaSearchResponse(cleanQuery, emptyList(), emptyMap())
+        synchronized(this) {
+            activeQuery = cleanQuery
+            currentPage = 0
+            ddgNextFormParams = emptyMap()
+            ddgHasNext = true
+            mojeekHasNext = true
+            seenKeys.clear()
+            accumulatedResults.clear()
+            lastEngineStatuses.clear()
         }
 
-        val encoded = URLEncoder.encode(cleanQuery, StandardCharsets.UTF_8.name())
+        val delta = loadNextPage()
+        return MetaSearchResponse(
+            query = cleanQuery,
+            results = synchronized(this) { accumulatedResults.toList() },
+            engineStatuses = delta.engineStatuses,
+            page = delta.pageLoaded,
+            hasMore = delta.hasMore,
+        )
+    }
+
+    /** Fetches the next page (2, 3, 4...) for the active query and returns only new unique hits. */
+    suspend fun loadNextPage(): MetaSearchPageDelta = withContext(Dispatchers.IO) {
+        val (query, nextPage, ddgParams, allowDdg, allowMojeek) = synchronized(this@MetaSearchEngine) {
+            PaginationRequest(
+                query = activeQuery,
+                page = currentPage + 1,
+                ddgFormParams = ddgNextFormParams,
+                allowDdg = ddgHasNext,
+                allowMojeek = mojeekHasNext,
+            )
+        }
+
+        if (query.isEmpty()) {
+            return@withContext MetaSearchPageDelta("", 0, emptyList(), 0, false, emptyMap())
+        }
+
+        val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
 
         val (ddgOutcome, mojeekOutcome) = coroutineScope {
-            val ddgDeferred = async { queryDuckDuckGo(encoded) }
-            val mojeekDeferred = async { queryMojeek(encoded) }
+            val ddgDeferred = async {
+                if (allowDdg) queryDuckDuckGo(encoded, nextPage, ddgParams)
+                else EngineOutcome(emptyList(), "end", emptyMap(), false)
+            }
+            val mojeekDeferred = async {
+                if (allowMojeek) queryMojeek(encoded, nextPage)
+                else EngineOutcome(emptyList(), "end", emptyMap(), false)
+            }
             ddgDeferred.await() to mojeekDeferred.await()
         }
 
@@ -97,43 +180,159 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             "Mojeek" to mojeekOutcome.status,
         )
 
-        // Merge & deduplicate by normalized URL
-        val merged = linkedMapOf<String, MetaSearchResult>()
-        val allResults = ddgOutcome.results + mojeekOutcome.results
-        for (item in allResults) {
-            val key = normalizeForDedup(item.url)
-            val existing = merged[key]
-            if (existing == null) {
-                merged[key] = item
-            } else {
-                val mergedSources = (existing.sources + item.sources).distinct()
-                val betterSnippet = if (existing.snippet.length >= item.snippet.length) {
-                    existing.snippet
-                } else {
-                    item.snippet
+        val newlyAdded = mutableListOf<MetaSearchResult>()
+        val totalCount: Int
+        val hasMore: Boolean
+
+        synchronized(this@MetaSearchEngine) {
+            currentPage = nextPage
+            ddgNextFormParams = ddgOutcome.nextFormParams
+            ddgHasNext = ddgOutcome.hasNext
+            mojeekHasNext = mojeekOutcome.hasNext
+            lastEngineStatuses.clear()
+            lastEngineStatuses.putAll(statuses)
+
+            // Interleave DDG & Mojeek results for balanced diversity
+            val maxLen = maxOf(ddgOutcome.results.size, mojeekOutcome.results.size)
+            for (i in 0 until maxLen) {
+                ddgOutcome.results.getOrNull(i)?.let { item ->
+                    val key = normalizeForDedup(item.url)
+                    if (seenKeys.add(key)) {
+                        accumulatedResults.add(item)
+                        newlyAdded.add(item)
+                    }
                 }
-                merged[key] = existing.copy(
-                    snippet = betterSnippet,
-                    sources = mergedSources,
-                )
+                mojeekOutcome.results.getOrNull(i)?.let { item ->
+                    val key = normalizeForDedup(item.url)
+                    if (seenKeys.add(key)) {
+                        accumulatedResults.add(item)
+                        newlyAdded.add(item)
+                    }
+                }
             }
+
+            totalCount = accumulatedResults.size
+            // Allow continuing pagination if either upstream reports more or returned hits
+            hasMore = (ddgHasNext || mojeekHasNext) && nextPage < 15
         }
 
-        MetaSearchResponse(
-            query = cleanQuery,
-            results = merged.values.toList(),
+        MetaSearchPageDelta(
+            query = query,
+            pageLoaded = nextPage,
+            newResults = newlyAdded,
+            totalResults = totalCount,
+            hasMore = hasMore,
             engineStatuses = statuses,
         )
     }
 
+    fun getAccumulatedSnapshot(): MetaSearchResponse = synchronized(this) {
+        MetaSearchResponse(
+            query = activeQuery,
+            results = accumulatedResults.toList(),
+            engineStatuses = LinkedHashMap(lastEngineStatuses),
+            page = currentPage,
+            hasMore = (ddgHasNext || mojeekHasNext) && currentPage < 15,
+        )
+    }
+
+    private data class PaginationRequest(
+        val query: String,
+        val page: Int,
+        val ddgFormParams: Map<String, String>,
+        val allowDdg: Boolean,
+        val allowMojeek: Boolean,
+    )
+
     private data class EngineOutcome(
         val results: List<MetaSearchResult>,
         val status: String,
+        val nextFormParams: Map<String, String> = emptyMap(),
+        val hasNext: Boolean = false,
     )
 
-    private fun queryDuckDuckGo(encodedQuery: String): EngineOutcome {
+    private fun queryDuckDuckGo(
+        encodedQuery: String,
+        page: Int,
+        prevFormParams: Map<String, String>,
+    ): EngineOutcome {
         val client = proxyManager.getOkHttpClient()
-        // Try DuckDuckGo HTML endpoint first, then fall back to Lite
+        val decodedQuery = URLDecoder.decode(encodedQuery, StandardCharsets.UTF_8.name())
+
+        // Page 2+ uses DuckDuckGo's HTML POST pagination form tokens (or offset fallback)
+        if (page > 1) {
+            try {
+                val formBuilder = FormBody.Builder()
+                if (prevFormParams.isNotEmpty()) {
+                    prevFormParams.forEach { (k, v) -> formBuilder.add(k, v) }
+                } else {
+                    val offset = (page - 1) * 30
+                    formBuilder.add("q", decodedQuery)
+                    formBuilder.add("s", offset.toString())
+                    formBuilder.add("dc", (offset + 1).toString())
+                    formBuilder.add("v", "l")
+                    formBuilder.add("o", "json")
+                    formBuilder.add("api", "d.js")
+                }
+
+                val postReq = Request.Builder()
+                    .url("https://html.duckduckgo.com/html/")
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Referer", "https://html.duckduckgo.com/html/")
+                    .post(formBuilder.build())
+                    .build()
+
+                client.newCall(postReq).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val html = response.body?.string().orEmpty()
+                        val (parsed, nextParams) = parseDuckDuckGoHtmlWithPagination(html)
+                        if (parsed.isNotEmpty()) {
+                            return EngineOutcome(
+                                results = parsed,
+                                status = "p$page • ${parsed.size} hits",
+                                nextFormParams = nextParams,
+                                hasNext = nextParams.isNotEmpty() || parsed.size >= 8,
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall through to Lite fallback below
+            }
+
+            // Fallback: DuckDuckGo Lite pagination via POST offset
+            return try {
+                val offset = (page - 1) * 20
+                val liteForm = FormBody.Builder()
+                    .add("q", decodedQuery)
+                    .add("s", offset.toString())
+                    .build()
+                val liteReq = Request.Builder()
+                    .url("https://lite.duckduckgo.com/lite/")
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .header("Referer", "https://lite.duckduckgo.com/lite/")
+                    .post(liteForm)
+                    .build()
+                client.newCall(liteReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return EngineOutcome(emptyList(), "HTTP ${resp.code}", emptyMap(), false)
+                    }
+                    val html = resp.body?.string().orEmpty()
+                    val parsed = parseDuckDuckGoLite(html)
+                    EngineOutcome(
+                        results = parsed,
+                        status = if (parsed.isEmpty()) "end" else "p$page • ${parsed.size} hits",
+                        nextFormParams = emptyMap(),
+                        hasNext = parsed.size >= 8,
+                    )
+                }
+            } catch (e: Exception) {
+                EngineOutcome(emptyList(), e.javaClass.simpleName, emptyMap(), false)
+            }
+        }
+
+        // Page 1 GET request
         val endpoints = listOf(
             "https://html.duckduckgo.com/html/?q=$encodedQuery&kp=-1",
             "https://lite.duckduckgo.com/lite/?q=$encodedQuery",
@@ -155,29 +354,45 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
                         return@use
                     }
                     val html = response.body?.string().orEmpty()
-                    val parsed = if (endpoint.contains("lite.duckduckgo.com")) {
-                        parseDuckDuckGoLite(html)
+                    if (endpoint.contains("lite.duckduckgo.com")) {
+                        val parsed = parseDuckDuckGoLite(html)
+                        if (parsed.isNotEmpty()) {
+                            return EngineOutcome(
+                                results = parsed,
+                                status = "${parsed.size} hits",
+                                nextFormParams = emptyMap(),
+                                hasNext = parsed.size >= 8,
+                            )
+                        } else {
+                            lastError = "0 hits"
+                        }
                     } else {
-                        parseDuckDuckGoHtml(html)
-                    }
-                    if (parsed.isNotEmpty()) {
-                        return EngineOutcome(parsed, "${parsed.size} hits")
-                    } else {
-                        lastError = "0 hits"
+                        val (parsed, nextParams) = parseDuckDuckGoHtmlWithPagination(html)
+                        if (parsed.isNotEmpty()) {
+                            return EngineOutcome(
+                                results = parsed,
+                                status = "${parsed.size} hits",
+                                nextFormParams = nextParams,
+                                hasNext = nextParams.isNotEmpty() || parsed.size >= 8,
+                            )
+                        } else {
+                            lastError = "0 hits"
+                        }
                     }
                 }
             } catch (e: Exception) {
                 lastError = e.javaClass.simpleName
             }
         }
-        return EngineOutcome(emptyList(), lastError)
+        return EngineOutcome(emptyList(), lastError, emptyMap(), false)
     }
 
-    private fun parseDuckDuckGoHtml(html: String): List<MetaSearchResult> {
+    private fun parseDuckDuckGoHtmlWithPagination(html: String): Pair<List<MetaSearchResult>, Map<String, String>> {
         val doc = Jsoup.parse(html)
         val items = mutableListOf<MetaSearchResult>()
         val resultBlocks = doc.select("div.result, div.results_links")
         for (block in resultBlocks) {
+            if (block.hasClass("result--ad") || block.selectFirst(".badge--ad") != null) continue
             val linkEl = block.selectFirst("a.result__a") ?: continue
             val title = linkEl.text().trim()
             val rawHref = linkEl.attr("href").trim()
@@ -195,9 +410,26 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
                     sources = listOf("DDG"),
                 ),
             )
-            if (items.size >= 18) break
         }
-        return items
+
+        // Capture DDG's hidden "Next" form parameters for true pagination
+        val nextFormParams = linkedMapOf<String, String>()
+        val nextForm = doc.select("div.nav-link form").lastOrNull()
+            ?: doc.select("form").firstOrNull { form ->
+                form.selectFirst("input[name=s]") != null &&
+                    form.selectFirst("input[type=submit]")?.attr("value")?.contains("Next", ignoreCase = true) == true
+            }
+        if (nextForm != null) {
+            for (input in nextForm.select("input[name]")) {
+                val name = input.attr("name").trim()
+                val value = input.attr("value")
+                if (name.isNotEmpty()) {
+                    nextFormParams[name] = value
+                }
+            }
+        }
+
+        return items to nextFormParams
     }
 
     private fun parseDuckDuckGoLite(html: String): List<MetaSearchResult> {
@@ -222,16 +454,22 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
                     sources = listOf("DDG"),
                 ),
             )
-            if (items.size >= 18) break
         }
         return items
     }
 
-    private fun queryMojeek(encodedQuery: String): EngineOutcome {
+    private fun queryMojeek(encodedQuery: String, page: Int): EngineOutcome {
         return try {
+            val startOffset = ((page - 1) * 10) + 1
+            val url = if (page <= 1) {
+                "https://www.mojeek.com/search?q=$encodedQuery&safe=0"
+            } else {
+                "https://www.mojeek.com/search?q=$encodedQuery&safe=0&s=$startOffset"
+            }
+
             val client = proxyManager.getOkHttpClient()
             val request = Request.Builder()
-                .url("https://www.mojeek.com/search?q=$encodedQuery&safe=0")
+                .url(url)
                 .header("Accept", "text/html,application/xhtml+xml")
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .get()
@@ -239,7 +477,7 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
 
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    return EngineOutcome(emptyList(), "HTTP ${response.code}")
+                    return EngineOutcome(emptyList(), "HTTP ${response.code}", emptyMap(), false)
                 }
                 val html = response.body?.string().orEmpty()
                 val doc = Jsoup.parse(html)
@@ -261,12 +499,17 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
                             sources = listOf("Mojeek"),
                         ),
                     )
-                    if (items.size >= 15) break
                 }
-                EngineOutcome(items, if (items.isEmpty()) "0 hits" else "${items.size} hits")
+
+                val hasNextLink = doc.select("a.pagination__next, a:contains(Next)").isNotEmpty()
+                EngineOutcome(
+                    results = items,
+                    status = if (items.isEmpty()) "end" else "p$page • ${items.size} hits",
+                    hasNext = hasNextLink || items.size >= 8,
+                )
             }
         } catch (e: Exception) {
-            EngineOutcome(emptyList(), e.javaClass.simpleName)
+            EngineOutcome(emptyList(), e.javaClass.simpleName, emptyMap(), false)
         }
     }
 
@@ -315,23 +558,54 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             .lowercase()
     }
 
-    /**
-     * Renders an ultra-fast, zero-JavaScript, ad-free obsidian dark HTML results page
-     * directly inside the WebView.
-     */
-    fun renderResultsHtml(response: MetaSearchResponse, routeBadge: String): String {
-        val safeQuery = escapeHtml(response.query)
-        val statusChips = response.engineStatuses.entries.joinToString("") { (engine, status) ->
+    /** Renders individual result cards HTML so page 2, 3, 4... can append seamlessly in-place. */
+    fun renderResultCardsHtml(results: List<MetaSearchResult>): String {
+        return results.joinToString("\n") { result ->
+            val badges = result.sources.joinToString("") { src ->
+                val cls = if (src == "DDG") "src-ddg" else "src-mojeek"
+                """<span class="src $cls">${escapeHtml(src)}</span>"""
+            }
+            val snippetHtml = if (result.snippet.isNotBlank()) {
+                """<p class="snippet">${escapeHtml(result.snippet)}</p>"""
+            } else {
+                ""
+            }
+            """
+            <a class="card" href="${escapeHtml(result.url)}">
+              <div class="meta">
+                <span class="domain">${escapeHtml(result.displayDomain)}</span>
+                <span class="badges">$badges</span>
+              </div>
+              <div class="title">${escapeHtml(result.title)}</div>
+              $snippetHtml
+            </a>
+            """.trimIndent()
+        }
+    }
+
+    fun renderStatusChipsHtml(engineStatuses: Map<String, String>, totalCount: Int, page: Int): String {
+        val totalChip = """<span class="chip"><span class="dot" style="background:#38BDF8"></span>$totalCount results • Page $page</span>"""
+        val engineChips = engineStatuses.entries.joinToString("") { (engine, status) ->
             val ok = status.contains("hits") && !status.startsWith("0 ")
             val dotColor = if (ok) "#22E5A0" else "#FBBF24"
             """<span class="chip"><span class="dot" style="background:$dotColor"></span>${escapeHtml(engine)}: ${escapeHtml(status)}</span>"""
         }
+        return totalChip + engineChips
+    }
+
+    /**
+     * Renders an ultra-fast, ad-free obsidian dark HTML results page supporting
+     * both automatic Infinite Scroll and manual "Load More Results" pagination.
+     */
+    fun renderResultsHtml(response: MetaSearchResponse, routeBadge: String): String {
+        val safeQuery = escapeHtml(response.query)
+        val statusChips = renderStatusChipsHtml(response.engineStatuses, response.results.size, response.page)
 
         val cardsHtml = if (response.results.isEmpty()) {
             """
             <div class="empty">
               <div class="empty-title">No unfiltered results returned</div>
-              <div class="empty-sub">Your DNS/proxy endpoint may be rate-limited by upstream engines. Try switching DoH provider, toggling a proxy, or entering a direct URL above.</div>
+              <div class="empty-sub">Your DNS/proxy endpoint may be rate-limited by upstream engines. Try switching DoH provider, toggling a proxy, or opening directly below.</div>
               <div class="fallback-links">
                 <a class="fallback-btn" href="https://lite.duckduckgo.com/lite/?q=${URLEncoder.encode(response.query, "UTF-8")}">Open DDG Lite directly</a>
                 <a class="fallback-btn" href="https://www.mojeek.com/search?q=${URLEncoder.encode(response.query, "UTF-8")}">Open Mojeek directly</a>
@@ -339,28 +613,11 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             </div>
             """.trimIndent()
         } else {
-            response.results.joinToString("\n") { result ->
-                val badges = result.sources.joinToString("") { src ->
-                    val cls = if (src == "DDG") "src-ddg" else "src-mojeek"
-                    """<span class="src $cls">${escapeHtml(src)}</span>"""
-                }
-                val snippetHtml = if (result.snippet.isNotBlank()) {
-                    """<p class="snippet">${escapeHtml(result.snippet)}</p>"""
-                } else {
-                    ""
-                }
-                """
-                <a class="card" href="${escapeHtml(result.url)}">
-                  <div class="meta">
-                    <span class="domain">${escapeHtml(result.displayDomain)}</span>
-                    <span class="badges">$badges</span>
-                  </div>
-                  <div class="title">${escapeHtml(result.title)}</div>
-                  $snippetHtml
-                </a>
-                """.trimIndent()
-            }
+            renderResultCardsHtml(response.results)
         }
+
+        val loadMoreDisplay = if (response.hasMore && response.results.isNotEmpty()) "block" else "none"
+        val endDisplay = if (!response.hasMore && response.results.isNotEmpty()) "block" else "none"
 
         return """
         <!DOCTYPE html>
@@ -373,7 +630,7 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
             body {
               margin: 0;
-              padding: 16px 14px 48px;
+              padding: 16px 14px 56px;
               background: #090C10;
               color: #F1F5F9;
               font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -488,6 +745,32 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
               line-height: 1.45;
               color: #94A3B8;
             }
+            .load-more-btn {
+              display: block;
+              width: 100%;
+              text-align: center;
+              text-decoration: none;
+              margin: 14px 0 8px;
+              padding: 13px 16px;
+              border-radius: 12px;
+              background: #161D26;
+              border: 1px solid #22E5A0;
+              color: #22E5A0;
+              font-weight: 600;
+              font-size: 14px;
+              cursor: pointer;
+            }
+            .load-more-btn.loading {
+              border-color: #2A3646;
+              color: #94A3B8;
+            }
+            .end-banner {
+              text-align: center;
+              font-family: monospace;
+              font-size: 11px;
+              color: #64748B;
+              padding: 14px 0;
+            }
             .empty {
               background: #10151C;
               border: 1px solid #2A3646;
@@ -528,21 +811,84 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
               font-family: monospace;
               font-size: 10px;
               color: #64748B;
-              margin-top: 18px;
+              margin-top: 10px;
             }
           </style>
         </head>
         <body>
           <div class="hdr">
             <div class="hdr-top">
-              <span class="eyebrow">ZERO-TRACE META-SEARCH • NO JS • NO ADS</span>
+              <span class="eyebrow">ZERO-TRACE META-SEARCH • INFINITE SCROLL</span>
               <span class="route">${escapeHtml(routeBadge)}</span>
             </div>
             <div class="q">$safeQuery</div>
-            <div class="chips">$statusChips</div>
+            <div class="chips" id="cinder-chips">$statusChips</div>
           </div>
-          $cardsHtml
-          <div class="foot">Cinder stripped all tracking redirects, cookies, and sponsored ads.</div>
+
+          <div id="cinder-results">
+            $cardsHtml
+          </div>
+
+          <a id="cinder-load-more" class="load-more-btn" href="$INTERNAL_SEARCH_MORE_URL" style="display:$loadMoreDisplay;">
+            Load More Results
+          </a>
+          <div id="cinder-end" class="end-banner" style="display:$endDisplay;">
+            End of unfiltered results
+          </div>
+          <div class="foot">Cinder stripped tracking redirects and sponsored ads.</div>
+
+          <script>
+            (function() {
+              var loading = false;
+              var hasMore = ${if (response.hasMore && response.results.isNotEmpty()) "true" else "false"};
+              var btn = document.getElementById('cinder-load-more');
+              var endEl = document.getElementById('cinder-end');
+              var container = document.getElementById('cinder-results');
+              var chipsEl = document.getElementById('cinder-chips');
+
+              function triggerMore() {
+                if (loading || !hasMore) return;
+                loading = true;
+                if (btn) {
+                  btn.classList.add('loading');
+                  btn.textContent = 'Loading next page from DDG + Mojeek…';
+                }
+                location.href = '$INTERNAL_SEARCH_MORE_URL';
+              }
+
+              window.__cinderAppendResults = function(newHtml, newChipsHtml, moreAvailable) {
+                loading = false;
+                hasMore = !!moreAvailable;
+                if (newHtml && container) {
+                  var tmp = document.createElement('div');
+                  tmp.innerHTML = newHtml;
+                  while (tmp.firstChild) {
+                    container.appendChild(tmp.firstChild);
+                  }
+                }
+                if (newChipsHtml && chipsEl) {
+                  chipsEl.innerHTML = newChipsHtml;
+                }
+                if (btn) {
+                  btn.classList.remove('loading');
+                  btn.textContent = 'Load More Results';
+                  btn.style.display = hasMore ? 'block' : 'none';
+                }
+                if (endEl) {
+                  endEl.style.display = hasMore ? 'none' : 'block';
+                }
+              };
+
+              window.addEventListener('scroll', function() {
+                if (!hasMore || loading) return;
+                var scrollPos = window.innerHeight + window.scrollY;
+                var threshold = document.documentElement.scrollHeight - 280;
+                if (scrollPos >= threshold) {
+                  triggerMore();
+                }
+              }, { passive: true });
+            })();
+          </script>
         </body>
         </html>
         """.trimIndent()

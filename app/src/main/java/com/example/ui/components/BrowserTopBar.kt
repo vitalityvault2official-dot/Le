@@ -50,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -63,8 +64,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.RouteStatus
-import com.example.ui.theme.AmberSignal
 import com.example.ui.theme.CyberMint
+import com.example.ui.theme.CyberMintDim
 import com.example.ui.theme.EmberCoral
 import com.example.ui.theme.EmberCoralDim
 import com.example.ui.theme.IceCyan
@@ -72,7 +73,8 @@ import com.example.ui.theme.IceCyanDim
 import com.example.ui.theme.SlateContainer
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.VioletTor
+
+private val DirectDohOrange = Color(0xFFFB923C)
 
 @Composable
 fun BrowserTopBar(
@@ -82,6 +84,8 @@ fun BrowserTopBar(
     isLoading: Boolean,
     loadProgress: Float,
     routeStatus: RouteStatus,
+    isDohActive: Boolean,
+    isSafeModeEnabled: Boolean,
     mediaCount: Int,
     onAddressChange: (String) -> Unit,
     onSubmit: (String) -> Unit,
@@ -92,14 +96,23 @@ fun BrowserTopBar(
     val focusManager = LocalFocusManager.current
     var isFocused by remember { mutableStateOf(false) }
 
+    val isTunnelRouted = routeStatus != RouteStatus.DIRECT
+    // Green = Proxy/VPN Active; Orange = Direct DoH; Gray = System DNS
     val statusDotColor by animateColorAsState(
-        targetValue = when (routeStatus) {
-            RouteStatus.VPN, RouteStatus.PROXY_AND_VPN -> CyberMint
-            RouteStatus.PROXY -> VioletTor
-            RouteStatus.DIRECT -> AmberSignal
+        targetValue = when {
+            isTunnelRouted -> CyberMint
+            isDohActive -> DirectDohOrange
+            else -> TextMuted
         },
         label = "statusDotColor",
     )
+    val statusLabel = when {
+        routeStatus == RouteStatus.PROXY_AND_VPN -> "VPN"
+        routeStatus == RouteStatus.VPN -> "VPN"
+        routeStatus == RouteStatus.PROXY -> "PRX"
+        isDohActive -> "DoH"
+        else -> "SYS"
+    }
 
     val pulseTransition = rememberInfiniteTransition(label = "routePulse")
     val pulseAlpha by pulseTransition.animateFloat(
@@ -113,7 +126,11 @@ fun BrowserTopBar(
     )
 
     val borderColor by animateColorAsState(
-        targetValue = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        targetValue = when {
+            isFocused -> MaterialTheme.colorScheme.primary
+            isSafeModeEnabled -> CyberMint.copy(alpha = 0.55f)
+            else -> MaterialTheme.colorScheme.outlineVariant
+        },
         label = "urlBorderColor",
     )
 
@@ -132,36 +149,48 @@ fun BrowserTopBar(
                     .fillMaxWidth()
                     .padding(horizontal = 6.dp, vertical = 6.dp),
             ) {
-                // VPN / Proxy Status Indicator Dot (48dp touch target)
-                val statusDescription = when (routeStatus) {
-                    RouteStatus.PROXY_AND_VPN -> "VPN and custom proxy active"
-                    RouteStatus.PROXY -> "Custom proxy active"
-                    RouteStatus.VPN -> "VPN tunnel active"
-                    RouteStatus.DIRECT -> "Direct routing with DoH"
+                // Real-time Connection Badge (Green = Proxy/VPN Active, Orange = Direct DoH)
+                val statusDescription = when {
+                    isTunnelRouted -> "Proxy or VPN tunnel active"
+                    isDohActive -> "Direct DNS over HTTPS active"
+                    else -> "Direct system DNS"
                 }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .size(48.dp)
-                        .clip(CircleShape)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable(onClick = onNetworkDotClick)
                         .semantics { contentDescription = statusDescription }
+                        .padding(horizontal = 4.dp)
                         .testTag("network_status_dot"),
                 ) {
-                    // Subtle outer halo
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .alpha(if (routeStatus == RouteStatus.DIRECT) 0.16f else pulseAlpha * 0.28f)
-                            .background(statusDotColor, CircleShape),
-                    )
-                    // Core crisp indicator dot
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .background(statusDotColor, CircleShape),
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = statusDotColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, statusDotColor.copy(alpha = 0.42f)),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .alpha(if (isTunnelRouted || isDohActive) pulseAlpha else 0.7f)
+                                    .background(statusDotColor, CircleShape),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = statusDotColor,
+                                    fontSize = 9.sp,
+                                ),
+                            )
+                        }
+                    }
                 }
 
                 // URL / Meta-Search Input Pill
@@ -194,7 +223,7 @@ fun BrowserTopBar(
                             modifier = Modifier.size(16.dp),
                         )
 
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(7.dp))
 
                         Box(
                             contentAlignment = Alignment.CenterStart,
@@ -235,6 +264,23 @@ fun BrowserTopBar(
                                     .onFocusChanged { isFocused = it.isFocused }
                                     .testTag("url_search_input"),
                             )
+                        }
+
+                        if (isSafeModeEnabled && !isFocused) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = CyberMintDim,
+                            ) {
+                                Text(
+                                    text = "SAFE",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = CyberMint,
+                                        fontSize = 8.sp,
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                )
+                            }
                         }
 
                         if (addressText.isNotEmpty() && isFocused) {
@@ -324,7 +370,6 @@ fun BrowserTopBar(
                 }
             }
 
-            // Ultra-thin loading progress bar / hairline divider
             if (isLoading) {
                 LinearProgressIndicator(
                     progress = { loadProgress.coerceIn(0.05f, 1f) },

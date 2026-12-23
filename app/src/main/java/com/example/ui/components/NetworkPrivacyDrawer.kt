@@ -119,10 +119,10 @@ fun NetworkPrivacyDrawer(
                     text = stringResource(R.string.network_privacy),
                     style = MaterialTheme.typography.headlineSmall,
                 )
-                val pillColor = when (uiState.routeStatus) {
-                    RouteStatus.VPN, RouteStatus.PROXY_AND_VPN -> CyberMint
-                    RouteStatus.PROXY -> VioletTor
-                    RouteStatus.DIRECT -> AmberSignal
+                val pillColor = when {
+                    uiState.routeStatus != RouteStatus.DIRECT -> CyberMint
+                    uiState.isDohActive -> androidx.compose.ui.graphics.Color(0xFFFB923C)
+                    else -> TextMuted
                 }
                 Surface(
                     shape = CircleShape,

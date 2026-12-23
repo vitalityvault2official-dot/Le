@@ -19,9 +19,11 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,6 +42,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ui.theme.CyberMint
 import com.example.ui.theme.CyberMintDim
+import com.example.ui.theme.IceCyan
+import com.example.ui.theme.IceCyanDim
 import com.example.ui.theme.SlateContainer
 import com.example.ui.theme.TextMuted
 
@@ -50,11 +54,13 @@ fun BrowserBottomBar(
     isHomeVisible: Boolean,
     isLoading: Boolean,
     isAdBlockEnabled: Boolean,
+    isSafeModeEnabled: Boolean,
     blockedCount: Long,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onReloadOrStop: () -> Unit,
     onHome: () -> Unit,
+    onToggleSafeMode: () -> Unit,
     onToggleAdBlock: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -65,6 +71,14 @@ fun BrowserBottomBar(
     val shieldTint by animateColorAsState(
         targetValue = if (isAdBlockEnabled) CyberMint else TextMuted,
         label = "shieldTint",
+    )
+    val safeBg by animateColorAsState(
+        targetValue = if (isSafeModeEnabled) IceCyanDim else SlateContainer,
+        label = "safeBg",
+    )
+    val safeTint by animateColorAsState(
+        targetValue = if (isSafeModeEnabled) IceCyan else TextMuted,
+        label = "safeTint",
     )
 
     Surface(
@@ -89,7 +103,7 @@ fun BrowserBottomBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(58.dp)
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 2.dp),
             ) {
                 IconButton(
                     onClick = onBack,
@@ -104,7 +118,7 @@ fun BrowserBottomBar(
                         } else {
                             TextMuted.copy(alpha = 0.45f)
                         },
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(21.dp),
                     )
                 }
 
@@ -121,7 +135,7 @@ fun BrowserBottomBar(
                         } else {
                             TextMuted.copy(alpha = 0.45f)
                         },
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(21.dp),
                     )
                 }
 
@@ -143,8 +157,32 @@ fun BrowserBottomBar(
                             },
                         ),
                         tint = if (isHomeVisible) CyberMint else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(21.dp),
                     )
+                }
+
+                // Safe / Reader Mode Toggle Button
+                IconButton(
+                    onClick = onToggleSafeMode,
+                    modifier = Modifier.testTag("safe_mode_toggle_button"),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(safeBg, RoundedCornerShape(10.dp)),
+                    ) {
+                        Icon(
+                            imageVector = if (isSafeModeEnabled) {
+                                Icons.Rounded.MenuBook
+                            } else {
+                                Icons.Outlined.MenuBook
+                            },
+                            contentDescription = stringResource(R.string.safe_mode_toggle),
+                            tint = safeTint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
 
                 // AdBlock Shield Toggle with live blocked counter pill
@@ -163,7 +201,7 @@ fun BrowserBottomBar(
                                 imageVector = if (isAdBlockEnabled) Icons.Rounded.Shield else Icons.Outlined.Shield,
                                 contentDescription = stringResource(R.string.adblock_toggle),
                                 tint = shieldTint,
-                                modifier = Modifier.size(19.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                         if (isAdBlockEnabled && blockedCount > 0L) {
@@ -197,7 +235,7 @@ fun BrowserBottomBar(
                         imageVector = Icons.Outlined.Tune,
                         contentDescription = stringResource(R.string.nav_settings),
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(21.dp),
                     )
                 }
             }

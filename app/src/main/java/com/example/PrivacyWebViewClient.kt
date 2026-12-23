@@ -1,8 +1,11 @@
 package com.example
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.webkit.CookieManager
@@ -16,26 +19,37 @@ import android.webkit.WebViewClient
 import org.json.JSONArray
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.Locale
 
 /**
- * Hardened zero-trace WebViewClient enforcing:
- * - Embedded Ad & Tracker blocking inside shouldInterceptRequest
+ * Hardened session-scoped privacy WebViewClient supporting:
+ * - Native deep linking (intent://, tg://, whatsapp://, mailto:, tel:, Instagram,
+ *   Facebook, Telegram, YouTube) with graceful WebView fallback
+ * - Ad & tracker blocking inside shouldInterceptRequest (without blocking CAPTCHAs)
  * - Passive open media & document link sniffing
- * - DNT: 1 / Sec-GPC: 1 privacy headers on top-level requests
+ * - Consistent session cookies & DOM storage so Cloudflare/reCAPTCHA pass cleanly
+ *   (wiped completely on Burn Session or app exit)
+ * - Automatic Safe / Reader Mode DOM cleaning injection when toggled ON
  * - Strict SSL error cancellation
- * - Full RAM/cookie/storage wipe helper
  */
 class PrivacyWebViewClient(
+    private val context: Context,
     private val isAdBlockEnabled: () -> Boolean,
+    private val isSafeModeEnabled: () -> Boolean,
     private val mediaSniffer: MediaSniffer,
     private val onBlockedIncrement: () -> Unit,
     private val onPageStartedCallback: (url: String) -> Unit,
     private val onPageFinishedCallback: (url: String, title: String) -> Unit,
     private val onInternalNavigation: (url: String) -> Boolean,
+    private val onExternalAppLaunched: (label: String) -> Unit,
     private val onSslWarning: (host: String) -> Unit,
 ) : WebViewClient() {
 
     private val emptyBlockedBytes = ByteArray(0)
+
+    // Guard against re-firing failed native app intents when falling back in WebView
+    @Volatile
+    private var lastFallbackUrl: String? = null
 
     override fun shouldInterceptRequest(
         view: WebView?,
@@ -43,7 +57,7 @@ class PrivacyWebViewClient(
     ): WebResourceResponse? {
         val url = request?.url?.toString() ?: return null
 
-        // Block known ad/analytics/tracking domains and tracker paths
+        // Block known ad/analytics/tracking domains (never blocks reCAPTCHA/Turnstile/hCaptcha)
         if (isAdBlockEnabled() && AdBlockEngine.isBlocked(url)) {
             AdBlockEngine.recordBlocked()
             onBlockedIncrement()
@@ -74,21 +88,144 @@ class PrivacyWebViewClient(
         val uri = request?.url ?: return false
         val url = uri.toString()
 
+        // 1. Handle internal Cinder browser commands (home, search-more pagination, etc.)
         if (url.startsWith("cinder://")) {
             return onInternalNavigation(url)
         }
 
-        val scheme = uri.scheme?.lowercase() ?: return true
-        // Disallow file:, content:, or arbitrary intent:// escapes from web content
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return true
+
+        // 2. Handle intent:// URIs with browser_fallback_url support
+        if (scheme == "intent") {
+            return handleIntentUri(view, url)
+        }
+
+        // 3. Handle direct native schemes (tg://, whatsapp://, mailto:, tel:)
+        if (scheme in EXTERNAL_SCHEMES) {
+            val launched = launchExternalIntent(uri, preferredPackages = emptyList(), label = scheme.uppercase(Locale.ROOT))
+            if (!launched) {
+                onExternalAppLaunched("No app found to handle $scheme:// link")
+            }
+            return true
+        }
+
+        // 4. Disallow unsafe local schemes from untrusted web pages
         if (scheme != "http" && scheme != "https" && scheme != "about") {
             return true
         }
 
-        // Attach zero-trace privacy headers on main-frame navigations
-        if (request.isForMainFrame && view != null && scheme.startsWith("http")) {
-            view.loadUrl(url, privacyHeaders())
-            return true
+        // 5. Deep-link known social/video domains into their installed native apps
+        if (request.isForMainFrame && scheme.startsWith("http") && url != lastFallbackUrl) {
+            val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: ""
+            val currentHost = view?.url?.let {
+                runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+            }.orEmpty()
+
+            val targetApp = matchExternalAppDomain(host)
+            // Avoid hijacking internal sub-navigation inside the same web app if user fell back to WebView
+            val isSameAppNavigation = targetApp != null && matchExternalAppDomain(currentHost)?.label == targetApp.label
+            if (targetApp != null && !isSameAppNavigation) {
+                val launched = launchExternalIntent(
+                    uri = uri,
+                    preferredPackages = targetApp.packages,
+                    label = targetApp.label,
+                )
+                if (launched) {
+                    return true
+                }
+                // App not installed: record fallback and let WebView load the URL normally
+                lastFallbackUrl = url
+                return false
+            }
         }
+
+        // IMPORTANT: Return false for normal HTTP/HTTPS navigations so cookies, Referer,
+        // POST callbacks, and Cloudflare/reCAPTCHA redirects complete without looping!
+        if (url == lastFallbackUrl) {
+            lastFallbackUrl = null
+        }
+        return false
+    }
+
+    private fun handleIntentUri(view: WebView?, intentUrl: String): Boolean {
+        return try {
+            val parsed = Intent.parseUri(intentUrl, Intent.URI_INTENT_SCHEME)
+            parsed.addCategory(Intent.CATEGORY_BROWSABLE)
+            parsed.component = null
+            parsed.selector = null
+            parsed.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+            // Prevent routing back into our own browser package
+            if (parsed.`package` == context.packageName) {
+                return false
+            }
+
+            if (parsed.resolveActivity(context.packageManager) != null) {
+                context.startActivity(parsed)
+                onExternalAppLaunched("Opened link in external app")
+                true
+            } else {
+                val fallback = parsed.getStringExtra("browser_fallback_url")
+                if (!fallback.isNullOrBlank() &&
+                    (fallback.startsWith("http://", ignoreCase = true) ||
+                        fallback.startsWith("https://", ignoreCase = true))
+                ) {
+                    lastFallbackUrl = fallback
+                    view?.loadUrl(fallback)
+                }
+                true
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun launchExternalIntent(
+        uri: Uri,
+        preferredPackages: List<String>,
+        label: String,
+    ): Boolean {
+        // First try preferred native packages explicitly (avoids chooser resolving to browsers)
+        for (pkg in preferredPackages) {
+            if (pkg == context.packageName) continue
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage(pkg)
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (intent.resolveActivity(context.packageManager) != null) {
+                    context.startActivity(intent)
+                    onExternalAppLaunched("Opened in $label")
+                    return true
+                }
+            } catch (_: ActivityNotFoundException) {
+                // Try next package
+            } catch (_: Exception) {
+                // Try next package
+            }
+        }
+
+        // For non-HTTP schemes (tg:, whatsapp:, mailto:, tel:), allow general system resolution
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            return try {
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val resolved = intent.resolveActivity(context.packageManager)
+                if (resolved != null && resolved.packageName != context.packageName) {
+                    context.startActivity(intent)
+                    onExternalAppLaunched("Opened in $label")
+                    true
+                } else {
+                    false
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         return false
     }
 
@@ -105,11 +242,12 @@ class PrivacyWebViewClient(
         val safeTitle = view?.title.orEmpty()
         onPageFinishedCallback(safeUrl, safeTitle)
 
-        // Inspect open DOM for document & <video>/<source> media links
         if (view != null &&
             (safeUrl.startsWith("http://", ignoreCase = true) ||
-                safeUrl.startsWith("https://", ignoreCase = true))
+                safeUrl.startsWith("https://", ignoreCase = true)) &&
+            !safeUrl.startsWith("https://cinder.local")
         ) {
+            // 1. Passive DOM scan for open media & document links
             view.evaluateJavascript(MediaSniffer.DOM_SCAN_SCRIPT) { jsonResult ->
                 if (jsonResult.isNullOrBlank() || jsonResult == "null") return@evaluateJavascript
                 try {
@@ -124,6 +262,11 @@ class PrivacyWebViewClient(
                     // Ignore malformed DOM results
                 }
             }
+
+            // 2. Automatically inject Safe / Reader Mode DOM cleaner if toggled ON
+            if (isSafeModeEnabled()) {
+                view.evaluateJavascript(SafeModeScripts.CLEANER_JS, null)
+            }
         }
     }
 
@@ -133,45 +276,92 @@ class PrivacyWebViewClient(
         error: SslError?,
     ) {
         handler?.cancel()
-        val host = error?.url?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }
+        val host = error?.url?.let { runCatching { Uri.parse(it).host }.getOrNull() }
             ?: "remote host"
         onSslWarning(host)
     }
 
     companion object {
+        private val EXTERNAL_SCHEMES = setOf("tg", "whatsapp", "mailto", "tel")
+
+        private data class ExternalAppRule(
+            val label: String,
+            val domains: Set<String>,
+            val packages: List<String>,
+        )
+
+        private val EXTERNAL_APP_RULES = listOf(
+            ExternalAppRule(
+                label = "Instagram",
+                domains = setOf("instagram.com"),
+                packages = listOf("com.instagram.android"),
+            ),
+            ExternalAppRule(
+                label = "Facebook",
+                domains = setOf("facebook.com", "fb.com", "m.facebook.com"),
+                packages = listOf("com.facebook.katana", "com.facebook.lite"),
+            ),
+            ExternalAppRule(
+                label = "Telegram",
+                domains = setOf("t.me", "telegram.me"),
+                packages = listOf("org.telegram.messenger"),
+            ),
+            ExternalAppRule(
+                label = "YouTube",
+                domains = setOf("youtube.com", "youtu.be", "m.youtube.com"),
+                packages = listOf("com.google.android.youtube"),
+            ),
+        )
+
+        private fun matchExternalAppDomain(host: String): ExternalAppRule? {
+            if (host.isEmpty()) return null
+            for (rule in EXTERNAL_APP_RULES) {
+                for (domain in rule.domains) {
+                    if (host == domain || host.endsWith(".$domain")) {
+                        return rule
+                    }
+                }
+            }
+            return null
+        }
+
         fun privacyHeaders(): Map<String, String> = mapOf(
             "DNT" to "1",
             "Sec-GPC" to "1",
-            "Save-Data" to "on",
         )
 
         /**
-         * Configures a WebView for zero-trace ephemeral browsing:
-         * no cookies, no disk cache, no history/form data, no geolocation,
-         * strict mixed content blocking, and generic rotated User-Agent.
+         * Configures a hardened session-scoped WebView:
+         * - Enables JS, DOM storage, and session/third-party cookies strictly in-session
+         *   so Cloudflare Turnstile, reCAPTCHA, and hCaptcha succeed without infinite loops
+         * - Blocks disk caching, form saving, geolocation, file access, and popups
+         * - Uses a single consistent standard Mobile Chrome UA per session
+         * - All cookies/storage/cache are scrubbed completely on Burn Session or app exit
          */
         @SuppressLint("SetJavaScriptEnabled")
         fun configureZeroTraceWebView(
             webView: WebView,
             userAgent: String,
-            javaScriptEnabled: Boolean,
+            javaScriptEnabled: Boolean = true,
         ) {
             webView.settings.apply {
                 this.javaScriptEnabled = javaScriptEnabled
                 javaScriptCanOpenWindowsAutomatically = false
                 setSupportMultipleWindows(false)
 
-                // Zero-trace persistence locks
+                // Session-friendly anti-bot compatibility (wiped on Burn / onDestroy)
+                domStorageEnabled = true
+                databaseEnabled = true
+
+                // No disk cache / no saved forms / no geolocation
                 cacheMode = WebSettings.LOAD_NO_CACHE
-                domStorageEnabled = false
-                databaseEnabled = false
                 setGeolocationEnabled(false)
                 @Suppress("DEPRECATION")
                 saveFormData = false
                 @Suppress("DEPRECATION")
                 savePassword = false
 
-                // Sandboxed access locks
+                // Sandboxed file/content locks
                 allowFileAccess = false
                 allowContentAccess = false
                 @Suppress("DEPRECATION")
@@ -179,7 +369,7 @@ class PrivacyWebViewClient(
                 @Suppress("DEPRECATION")
                 allowUniversalAccessFromFileURLs = false
 
-                // Viewport & security defaults
+                // Standard modern browser rendering
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 builtInZoomControls = true
@@ -193,22 +383,20 @@ class PrivacyWebViewClient(
                 }
             }
 
-            // Disable all first-party and third-party cookies
+            // Allow session cookies (including third-party CAPTCHA iframes) during active browsing;
+            // wipe them completely on Burn Session or app exit (onDestroy).
             val cookieManager = CookieManager.getInstance()
-            cookieManager.setAcceptCookie(false)
-            cookieManager.setAcceptThirdPartyCookies(webView, false)
-            cookieManager.removeAllCookies(null)
-            cookieManager.flush()
+            cookieManager.setAcceptCookie(true)
+            cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-            // Remove Android accessibility/autofill hints where applicable
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 webView.importantForAutofill = WebView.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             }
         }
 
         /**
-         * Immediately destroys all WebView RAM cache, cookies, WebStorage,
-         * history, SSL preferences, and residual app_webview cache directories.
+         * Immediately destroys all WebView RAM cache, session cookies, WebStorage,
+         * IndexedDB, history, SSL preferences, and residual app_webview directories.
          */
         fun wipeWebViewSession(webView: WebView?, context: Context) {
             try {
@@ -240,18 +428,26 @@ class PrivacyWebViewClient(
                 // Ignore
             }
 
-            // Scrub residual on-disk WebView caches strictly within app private dir
-            val dirsToClean = listOf(
+            val dataDir = context.applicationInfo.dataDir
+            val dirsAndFilesToClean = listOf(
                 context.cacheDir,
-                File(context.applicationInfo.dataDir, "app_webview/Cache"),
-                File(context.applicationInfo.dataDir, "app_webview/Code Cache"),
-                File(context.applicationInfo.dataDir, "app_webview/Local Storage"),
-                File(context.applicationInfo.dataDir, "app_webview/Session Storage"),
+                File(dataDir, "app_webview/Cache"),
+                File(dataDir, "app_webview/Code Cache"),
+                File(dataDir, "app_webview/Local Storage"),
+                File(dataDir, "app_webview/Session Storage"),
+                File(dataDir, "app_webview/IndexedDB"),
+                File(dataDir, "app_webview/Cookies"),
+                File(dataDir, "app_webview/Cookies-journal"),
+                File(dataDir, "app_webview/Default/Cookies"),
+                File(dataDir, "app_webview/Default/Cookies-journal"),
+                File(dataDir, "app_webview/Default/Local Storage"),
+                File(dataDir, "app_webview/Default/Session Storage"),
+                File(dataDir, "app_webview/Default/IndexedDB"),
             )
-            dirsToClean.forEach { dir ->
+            dirsAndFilesToClean.forEach { target ->
                 runCatching {
-                    if (dir.exists()) {
-                        dir.deleteRecursively()
+                    if (target.exists()) {
+                        target.deleteRecursively()
                     }
                 }
             }

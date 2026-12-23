@@ -18,7 +18,6 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 
 enum class DohProvider(val label: String, val endpoint: String, val shortCode: String) {
     CLOUDFLARE("Cloudflare 1.1.1.1", "https://1.1.1.1/dns-query", "CF DoH"),
@@ -53,7 +52,8 @@ sealed class ProxyApplyResult {
 /**
  * Manages DNS over HTTPS (Cloudflare/Quad9), custom SOCKS5/HTTP proxy routing
  * across both OkHttp and WebView (via ProxyController), VPN state detection,
- * WireGuard/Orbot intent triggers, and randomized generic User-Agent profiles.
+ * WireGuard/Orbot intent triggers, and a consistent session User-Agent so
+ * Cloudflare / reCAPTCHA challenges never loop on mismatched headers.
  */
 class ProxyManager(private val context: Context) {
 
@@ -61,26 +61,25 @@ class ProxyManager(private val context: Context) {
         const val PACKAGE_WIREGUARD = "com.wireguard.android"
         const val PACKAGE_ORBOT = "org.torproject.android"
 
+        // Standard, realistic Mobile Chrome Android User-Agent kept consistent per session
+        val DEFAULT_USER_AGENT = UserAgentProfile(
+            label = "Chrome Android",
+            value = "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        )
+
         val USER_AGENT_PROFILES = listOf(
+            DEFAULT_USER_AGENT,
             UserAgentProfile(
-                label = "Firefox Linux",
-                value = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+                label = "Chrome Pixel",
+                value = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36",
             ),
             UserAgentProfile(
                 label = "Firefox Android",
-                value = "Mozilla/5.0 (Android 14; Mobile; rv:128.0) Gecko/128.0 Firefox/128.0",
+                value = "Mozilla/5.0 (Android 14; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0",
             ),
             UserAgentProfile(
-                label = "Chrome Generic",
-                value = "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
-            ),
-            UserAgentProfile(
-                label = "Safari iOS",
-                value = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
-            ),
-            UserAgentProfile(
-                label = "Desktop Edge",
-                value = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0",
+                label = "Chrome Desktop",
+                value = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             ),
         )
     }
@@ -93,8 +92,9 @@ class ProxyManager(private val context: Context) {
     var proxySettings: ProxySettings = ProxySettings()
         private set
 
+    // Consistent per-session User-Agent (never randomized per request)
     @Volatile
-    var currentUserAgentIndex: Int = Random.nextInt(USER_AGENT_PROFILES.size)
+    var currentUserAgentIndex: Int = 0
         private set
 
     val currentUserAgent: UserAgentProfile
@@ -105,7 +105,7 @@ class ProxyManager(private val context: Context) {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-            .cache(null) // Zero-trace: never write HTTP cache to disk
+            .cache(null)
             .build()
     }
 
@@ -120,9 +120,10 @@ class ProxyManager(private val context: Context) {
     }
 
     private fun buildClient(): OkHttpClient {
+        val sessionUa = currentUserAgent.value
         val builder = OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(14, TimeUnit.SECONDS)
+            .readTimeout(22, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
@@ -131,21 +132,19 @@ class ProxyManager(private val context: Context) {
                 val request = chain.request().newBuilder()
                     .header("DNT", "1")
                     .header("Sec-GPC", "1")
-                    .header("User-Agent", currentUserAgent.value)
+                    .header("User-Agent", sessionUa)
                     .removeHeader("Cookie")
                     .build()
                 chain.proceed(request)
             }
 
-        // Apply custom SOCKS5 / HTTP proxy when active
         val proxy = proxySettings
         if (proxy.enabled && proxy.host.isNotBlank() && proxy.port in 1..65535) {
             val socketAddr = InetSocketAddress.createUnresolved(proxy.host.trim(), proxy.port)
             builder.proxy(Proxy(proxy.protocol.javaType, socketAddr))
-            // Avoid leaking DNS queries locally when proxying over SOCKS5/HTTP
+            // Keep DNS resolution delegated through the proxy / system resolver
             builder.dns(Dns.SYSTEM)
         } else {
-            // Apply DNS over HTTPS (DoH) resolver when not overridden by proxy
             val doh = buildDohDns(dohProvider)
             if (doh != null) {
                 builder.dns(doh)
@@ -192,17 +191,12 @@ class ProxyManager(private val context: Context) {
         }
     }
 
+    /** Manually rotates the session User-Agent profile (never called automatically per request). */
     fun rotateUserAgent(): UserAgentProfile {
         synchronized(this) {
-            val next = if (USER_AGENT_PROFILES.size > 1) {
-                (currentUserAgentIndex + 1 + Random.nextInt(USER_AGENT_PROFILES.size - 1)) %
-                    USER_AGENT_PROFILES.size
-            } else {
-                0
-            }
-            currentUserAgentIndex = next
+            currentUserAgentIndex = (currentUserAgentIndex + 1) % USER_AGENT_PROFILES.size
             cachedClient = null
-            return USER_AGENT_PROFILES[next]
+            return currentUserAgent
         }
     }
 
@@ -313,9 +307,10 @@ class ProxyManager(private val context: Context) {
         }
     }
 
+    /** Resets cached OkHttp client on session wipe while keeping a valid standard Chrome UA. */
     fun wipeSession() {
-        rotateUserAgent()
         synchronized(this) {
+            currentUserAgentIndex = 0
             cachedClient = null
         }
     }

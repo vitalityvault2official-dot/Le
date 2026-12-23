@@ -10,6 +10,8 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
@@ -21,16 +23,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -107,7 +108,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
-            // Zero-trace guarantee on exit
+            // Wipe all session cookies, cache, storage & WebStorage automatically on exit
             PrivacyWebViewClient.wipeWebViewSession(null, applicationContext)
         }
         super.onDestroy()
@@ -167,7 +168,6 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
         viewModel.notifyMessage(context.getString(R.string.url_copied))
     }
 
-    // Collect toast/status messages
     LaunchedEffect(Unit) {
         viewModel.messages.collect { message ->
             snackbarHostState.currentSnackbarData?.dismiss()
@@ -178,7 +178,6 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
         }
     }
 
-    // Drive WebView imperatives cleanly from ViewModel commands
     LaunchedEffect(webViewRef) {
         val wv = webViewRef ?: return@LaunchedEffect
         viewModel.commands.collect { command ->
@@ -191,6 +190,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     "UTF-8",
                     null,
                 )
+                is BrowserCommand.EvaluateJs -> wv.evaluateJavascript(command.script, null)
                 BrowserCommand.GoBack -> wv.goBack()
                 BrowserCommand.GoForward -> wv.goForward()
                 BrowserCommand.Reload -> wv.reload()
@@ -208,7 +208,6 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
         }
     }
 
-    // System back button navigation
     BackHandler(enabled = uiState.showMediaSheet || uiState.showNetworkDrawer || !uiState.isHomeVisible) {
         when {
             uiState.showMediaSheet -> viewModel.setShowMediaSheet(false)
@@ -238,6 +237,8 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                 isLoading = uiState.isLoading,
                 loadProgress = uiState.loadProgress,
                 routeStatus = uiState.routeStatus,
+                isDohActive = uiState.isDohActive,
+                isSafeModeEnabled = uiState.isSafeModeEnabled,
                 mediaCount = detectedMedia.size,
                 onAddressChange = viewModel::onAddressTextChanged,
                 onSubmit = viewModel::submitInput,
@@ -253,11 +254,13 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                 isHomeVisible = uiState.isHomeVisible,
                 isLoading = uiState.isLoading,
                 isAdBlockEnabled = uiState.isAdBlockEnabled,
+                isSafeModeEnabled = uiState.isSafeModeEnabled,
                 blockedCount = uiState.blockedCount,
                 onBack = viewModel::goBack,
                 onForward = viewModel::goForward,
                 onReloadOrStop = viewModel::reloadOrStop,
                 onHome = viewModel::goHome,
+                onToggleSafeMode = viewModel::toggleSafeMode,
                 onToggleAdBlock = viewModel::toggleAdBlock,
                 onOpenSettings = { viewModel.setShowNetworkDrawer(true) },
             )
@@ -272,7 +275,6 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                 .padding(innerPadding)
                 .background(VoidBlack),
         ) {
-            // Keep WebView mounted so commands & back-stack stay instant; hide when on Home
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
@@ -283,7 +285,9 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                             javaScriptEnabled = uiState.isJavaScriptEnabled,
                         )
                         webViewClient = PrivacyWebViewClient(
+                            context = ctx,
                             isAdBlockEnabled = { viewModel.uiState.value.isAdBlockEnabled },
+                            isSafeModeEnabled = { viewModel.uiState.value.isSafeModeEnabled },
                             mediaSniffer = viewModel.mediaSniffer,
                             onBlockedIncrement = { viewModel.onBlockedIncrement() },
                             onPageStartedCallback = { url -> viewModel.onPageStarted(url) },
@@ -291,11 +295,26 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                                 viewModel.onPageFinished(url, title)
                             },
                             onInternalNavigation = { url -> viewModel.handleInternalNavigation(url) },
+                            onExternalAppLaunched = { msg -> viewModel.notifyMessage(msg) },
                             onSslWarning = { host -> viewModel.onSslWarning(host) },
                         )
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                 viewModel.onProgressChanged(newProgress)
+                            }
+
+                            // Automatically deny all untrusted hardware/media permission prompts
+                            override fun onPermissionRequest(request: PermissionRequest?) {
+                                request?.deny()
+                                viewModel.notifyMessage("Blocked site camera/mic permission request")
+                            }
+
+                            // Automatically deny all geolocation prompts
+                            override fun onGeolocationPermissionsShowPrompt(
+                                origin: String?,
+                                callback: GeolocationPermissions.Callback?,
+                            ) {
+                                callback?.invoke(origin, false, false)
                             }
                         }
                         viewModel.attachWebView(this)
@@ -320,7 +339,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                 )
             }
 
-            // Meta-Search Aggregator In-Flight Overlay
+            // Meta-Search Aggregator In-Flight Overlay (initial query only; pagination appends inline)
             AnimatedVisibility(
                 visible = uiState.isSearching,
                 enter = fadeIn(tween(150)),
