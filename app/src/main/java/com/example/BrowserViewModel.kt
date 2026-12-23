@@ -17,8 +17,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
-import java.net.URLEncoder
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 enum class RouteStatus {
     DIRECT,
@@ -57,7 +58,11 @@ data class BrowserUiState(
     val isSearching: Boolean = false,
     val isLoadingMoreResults: Boolean = false,
     val burnCount: Int = 0,
+    val selectedCategory: SearchCategory = SearchCategory.ALL,
 ) {
+    val isSearchResultsPage: Boolean
+        get() = !isHomeVisible && currentUrl.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)
+
     val routeStatus: RouteStatus
         get() = when {
             proxySettings.enabled && isVpnActive -> RouteStatus.PROXY_AND_VPN
@@ -128,6 +133,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 12)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
+    private val _downloadRequests = MutableSharedFlow<DetectedMediaItem>(extraBufferCapacity = 8)
+    val downloadRequests: SharedFlow<DetectedMediaItem> = _downloadRequests.asSharedFlow()
+
     fun refreshNetworkAndCompanionStatus() {
         _uiState.update { state ->
             state.copy(
@@ -142,12 +150,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(addressText = value) }
     }
 
+    fun selectSearchCategory(category: SearchCategory) {
+        val state = _uiState.value
+        _uiState.update { it.copy(selectedCategory = category) }
+        if (state.isSearchResultsPage && !state.isSearching && state.addressText.isNotBlank()) {
+            runMetaSearch(state.addressText, category)
+        }
+    }
+
     fun submitInput(rawInput: String) {
         refreshNetworkAndCompanionStatus()
         when (val target = MetaSearchEngine.resolveInput(rawInput)) {
             NavigationTarget.Home -> goHome()
             is NavigationTarget.DirectUrl -> navigateToUrl(target.url)
-            is NavigationTarget.SearchQuery -> runMetaSearch(target.query)
+            is NavigationTarget.SearchQuery -> {
+                val category = target.category ?: _uiState.value.selectedCategory
+                _uiState.update { it.copy(selectedCategory = category) }
+                runMetaSearch(target.query, category)
+            }
         }
     }
 
@@ -201,10 +221,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    private fun runMetaSearch(query: String) {
+    private fun runMetaSearch(query: String, category: SearchCategory = _uiState.value.selectedCategory) {
         val tabId = tabManager.activeTabId.value
-        val searchUrl = MetaSearchEngine.INTERNAL_SEARCH_PREFIX +
-            URLEncoder.encode(query, StandardCharsets.UTF_8.name())
+        val searchUrl = MetaSearchEngine.buildSearchInternalUrl(query, category)
         tabManager.updateTabMetadata(
             tabId = tabId,
             url = searchUrl,
@@ -214,6 +233,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         mediaSniffer.clear()
         _uiState.update { state ->
             state.copy(
+                showTabSwitcher = false,
+                showHistoryScreen = false,
                 isHomeVisible = false,
                 isSearching = true,
                 isLoading = true,
@@ -223,11 +244,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 currentUrl = searchUrl,
                 pageTitle = "$query — Cinder",
                 isSecureHttps = true,
+                selectedCategory = category,
             )
         }
 
         viewModelScope.launch {
-            val response = metaSearchEngine.search(query)
+            val response = metaSearchEngine.search(query, category)
             val routeBadge = _uiState.value.routeBadge
             val html = metaSearchEngine.renderResultsHtml(response, routeBadge)
             _commands.tryEmit(
@@ -253,7 +275,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             val delta = metaSearchEngine.loadNextPage()
-            val newCardsHtml = metaSearchEngine.renderResultCardsHtml(delta.newResults)
+            val newCardsHtml = metaSearchEngine.renderResultCardsHtml(delta.newResults, delta.category)
             val newChipsHtml = metaSearchEngine.renderStatusChipsHtml(
                 delta.engineStatuses,
                 delta.totalResults,
@@ -316,9 +338,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun syncUiToTab(tab: BrowserTab) {
         val activeView = tabManager.getActiveWebView(tab.id)
         val isSearchUrl = tab.url.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)
+        val parsedSearch = if (isSearchUrl) {
+            MetaSearchEngine.resolveInput(tab.url) as? NavigationTarget.SearchQuery
+        } else {
+            null
+        }
         val displayText = when {
             tab.isHome -> ""
-            isSearchUrl -> tab.title
+            isSearchUrl -> parsedSearch?.query ?: tab.title
             else -> tab.url
         }
         _uiState.update { state ->
@@ -335,6 +362,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 loadProgress = 0f,
                 canGoBack = activeView?.canGoBack() ?: false,
                 canGoForward = activeView?.canGoForward() ?: false,
+                selectedCategory = parsedSearch?.category ?: state.selectedCategory,
             )
         }
     }
@@ -481,8 +509,56 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 submitInput(url)
                 true
             }
+            url.startsWith(MetaSearchEngine.INTERNAL_DOWNLOAD_PREFIX) -> {
+                val encodedUrl = url.removePrefix(MetaSearchEngine.INTERNAL_DOWNLOAD_PREFIX)
+                val targetUrl = runCatching {
+                    URLDecoder.decode(encodedUrl, StandardCharsets.UTF_8.name())
+                }.getOrDefault("")
+                if (targetUrl.startsWith("http://", ignoreCase = true) ||
+                    targetUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    val item = buildDirectDownloadItem(targetUrl)
+                    _downloadRequests.tryEmit(item)
+                } else {
+                    _messages.tryEmit("Invalid download link")
+                }
+                true
+            }
             else -> false
         }
+    }
+
+    private fun buildDirectDownloadItem(targetUrl: String): DetectedMediaItem {
+        val pathOnly = targetUrl.substringBefore('?').substringBefore('#')
+        val rawSeg = pathOnly.substringAfterLast('/', "")
+        val detectedExt = rawSeg.substringAfterLast('.', "")
+            .lowercase(Locale.ROOT)
+            .takeIf { it.isNotEmpty() && it.length <= 5 && rawSeg.contains('.') }
+
+        val fallbackExt = when (_uiState.value.selectedCategory) {
+            SearchCategory.PDF -> "pdf"
+            SearchCategory.IMAGES -> "jpg"
+            SearchCategory.VIDEOS -> "mp4"
+            SearchCategory.MUSIC -> "mp3"
+            SearchCategory.ALL -> "bin"
+        }
+        val ext = detectedExt ?: fallbackExt
+        val baseName = rawSeg.takeIf { it.isNotBlank() && it.contains('.') }
+            ?: "cinder_${System.currentTimeMillis()}.$ext"
+        val category = when {
+            ext == "m3u8" -> MediaCategory.HLS_PLAYLIST
+            ext in MediaSniffer.MEDIA_EXTENSIONS || _uiState.value.selectedCategory == SearchCategory.VIDEOS || _uiState.value.selectedCategory == SearchCategory.MUSIC ->
+                MediaCategory.MEDIA_STREAM
+            else -> MediaCategory.DOCUMENT
+        }
+        return DetectedMediaItem(
+            id = targetUrl,
+            url = targetUrl,
+            fileName = baseName.take(90),
+            extension = ext.uppercase(Locale.ROOT),
+            category = category,
+            sizeProbed = true,
+        )
     }
 
     fun goBack() {
@@ -698,6 +774,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     blockedCount = 0L,
                     userAgentLabel = resetUa.label,
                     userAgentValue = resetUa.value,
+                    selectedCategory = SearchCategory.ALL,
                     isBurning = false,
                     burnCount = state.burnCount + 1,
                 )

@@ -1,6 +1,9 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -65,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.RouteStatus
+import com.example.SearchCategory
 import com.example.TabManager
 import com.example.ui.theme.CyberMint
 import com.example.ui.theme.CyberMintDim
@@ -82,6 +86,8 @@ private val DirectDohOrange = Color(0xFFFB923C)
 fun BrowserTopBar(
     addressText: String,
     isHomeVisible: Boolean,
+    isSearchResultsPage: Boolean,
+    selectedCategory: SearchCategory,
     isSecureHttps: Boolean,
     isLoading: Boolean,
     loadProgress: Float,
@@ -92,6 +98,7 @@ fun BrowserTopBar(
     mediaCount: Int,
     onAddressChange: (String) -> Unit,
     onSubmit: (String) -> Unit,
+    onSelectCategory: (SearchCategory) -> Unit,
     onNetworkDotClick: () -> Unit,
     onTabBadgeClick: () -> Unit,
     onMediaBadgeClick: () -> Unit,
@@ -236,7 +243,7 @@ fun BrowserTopBar(
                         ) {
                             if (addressText.isEmpty()) {
                                 Text(
-                                    text = stringResource(R.string.search_hint),
+                                    text = selectedCategory.hintText,
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         color = TextMuted,
                                         fontSize = 12.sp,
@@ -270,6 +277,24 @@ fun BrowserTopBar(
                                     .onFocusChanged { isFocused = it.isFocused }
                                     .testTag("url_search_input"),
                             )
+                        }
+
+                        if (selectedCategory != SearchCategory.ALL && !isFocused) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(5.dp),
+                                color = CyberMintDim,
+                                border = BorderStroke(0.8.dp, CyberMint.copy(alpha = 0.45f)),
+                            ) {
+                                Text(
+                                    text = selectedCategory.badgeText ?: selectedCategory.label.uppercase(),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = CyberMint,
+                                        fontSize = 7.sp,
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                )
+                            }
                         }
 
                         if (isSafeModeEnabled && !isFocused) {
@@ -397,6 +422,19 @@ fun BrowserTopBar(
                         )
                     }
                 }
+            }
+
+            AnimatedVisibility(
+                visible = (isFocused && !isHomeVisible) || isSearchResultsPage,
+                enter = expandVertically(tween(150)),
+                exit = shrinkVertically(tween(140)),
+            ) {
+                SearchCategoryFilterRow(
+                    selectedCategory = selectedCategory,
+                    onSelectCategory = onSelectCategory,
+                    tagPrefix = "topbar_category_chip",
+                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, bottom = 4.dp),
+                )
             }
 
             if (isLoading) {

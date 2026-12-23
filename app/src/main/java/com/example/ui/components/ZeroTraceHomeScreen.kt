@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,8 +29,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.LocalFireDepartment
@@ -63,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BrowserUiState
 import com.example.R
+import com.example.SearchCategory
 import com.example.ui.theme.AmberSignal
 import com.example.ui.theme.CyberMint
 import com.example.ui.theme.CyberMintDim
@@ -89,6 +97,7 @@ private val QUICK_TARGETS = listOf(
 fun ZeroTraceHomeScreen(
     uiState: BrowserUiState,
     onSubmitQuery: (String) -> Unit,
+    onSelectCategory: (SearchCategory) -> Unit,
     onOpenNetworkDrawer: () -> Unit,
     onToggleAdBlock: () -> Unit,
     onRotateUserAgent: () -> Unit,
@@ -228,7 +237,7 @@ fun ZeroTraceHomeScreen(
                     ) {
                         if (homeQuery.isEmpty()) {
                             Text(
-                                text = "Ask DDG + Mojeek or enter URL…",
+                                text = uiState.selectedCategory.hintText,
                                 style = MaterialTheme.typography.bodyMedium.copy(color = TextMuted),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -281,7 +290,16 @@ fun ZeroTraceHomeScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Horizontal Direct Search Category Filter Chips (All, Videos, Images, PDF, Music)
+            SearchCategoryFilterRow(
+                selectedCategory = uiState.selectedCategory,
+                onSelectCategory = onSelectCategory,
+                tagPrefix = "home_category_chip",
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
 
             // 3-Column Live Telemetry Status Strip
             Row(
@@ -425,6 +443,72 @@ private fun TelemetryCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+fun SearchCategoryFilterRow(
+    selectedCategory: SearchCategory,
+    onSelectCategory: (SearchCategory) -> Unit,
+    tagPrefix: String,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        SearchCategory.entries.forEach { category ->
+            val isSelected = category == selectedCategory
+            val icon = when (category) {
+                SearchCategory.ALL -> Icons.Outlined.Apps
+                SearchCategory.VIDEOS -> Icons.Outlined.PlayCircle
+                SearchCategory.IMAGES -> Icons.Outlined.Image
+                SearchCategory.PDF -> Icons.Outlined.PictureAsPdf
+                SearchCategory.MUSIC -> Icons.Outlined.MusicNote
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .heightIn(min = 48.dp)
+                    .clip(CircleShape)
+                    .clickable { onSelectCategory(category) }
+                    .testTag("${tagPrefix}_${category.queryTag}"),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (isSelected) CyberMintDim else ObsidianSurface,
+                    border = BorderStroke(
+                        width = if (isSelected) 1.3.dp else 1.dp,
+                        color = if (isSelected) CyberMint else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                    shadowElevation = if (isSelected) 6.dp else 0.dp,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = if (isSelected) CyberMint else TextSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = category.label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = if (isSelected) CyberMint else TextSecondary,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
     }
 }

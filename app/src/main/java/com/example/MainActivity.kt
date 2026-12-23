@@ -324,6 +324,12 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.downloadRequests.collect { item ->
+            startDownloadSafely(item)
+        }
+    }
+
     // Drive active/targeted tab WebView commands cleanly from ViewModel
     LaunchedEffect(Unit) {
         viewModel.commands.collect { command ->
@@ -408,6 +414,8 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                 BrowserTopBar(
                     addressText = uiState.addressText,
                     isHomeVisible = uiState.isHomeVisible,
+                    isSearchResultsPage = uiState.isSearchResultsPage,
+                    selectedCategory = uiState.selectedCategory,
                     isSecureHttps = uiState.isSecureHttps,
                     isLoading = uiState.isLoading,
                     loadProgress = uiState.loadProgress,
@@ -418,6 +426,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     mediaCount = detectedMedia.size,
                     onAddressChange = viewModel::onAddressTextChanged,
                     onSubmit = viewModel::submitInput,
+                    onSelectCategory = viewModel::selectSearchCategory,
                     onNetworkDotClick = { viewModel.setShowNetworkDrawer(true) },
                     onTabBadgeClick = { viewModel.setShowTabSwitcher(true) },
                     onMediaBadgeClick = { viewModel.setShowMediaSheet(true) },
@@ -466,6 +475,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     ZeroTraceHomeScreen(
                         uiState = uiState,
                         onSubmitQuery = viewModel::submitInput,
+                        onSelectCategory = viewModel::selectSearchCategory,
                         onOpenNetworkDrawer = { viewModel.setShowNetworkDrawer(true) },
                         onToggleAdBlock = viewModel::toggleAdBlock,
                         onRotateUserAgent = viewModel::rotateUserAgent,
@@ -500,7 +510,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                                 )
                                 Spacer(modifier = Modifier.height(14.dp))
                                 Text(
-                                    text = "Querying DDG + Mojeek",
+                                    text = "Querying DDG + Mojeek (${uiState.selectedCategory.label})",
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
