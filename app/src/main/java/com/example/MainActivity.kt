@@ -4,16 +4,20 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.view.ViewGroup
 import android.webkit.GeolocationPermissions
+import android.webkit.JsResult
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebView
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -50,7 +54,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,8 +69,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.components.BrowserBottomBar
 import com.example.ui.components.BrowserTopBar
+import com.example.ui.components.HistoryScreen
 import com.example.ui.components.MediaSnifferSheet
 import com.example.ui.components.NetworkPrivacyDrawer
+import com.example.ui.components.TabSwitcherScreen
 import com.example.ui.components.ZeroTraceHomeScreen
 import com.example.ui.theme.CinderTheme
 import com.example.ui.theme.CyberMint
@@ -86,6 +91,15 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
         )
+
+        // Scrub residual session files directly on disk without booting Chromium prematurely
+        if (savedInstanceState == null) {
+            PrivacyWebViewClient.wipeWebViewSession(
+                webView = null,
+                context = applicationContext,
+                initializeWebViewIfNeeded = false,
+            )
+        }
 
         handleExternalIntent(intent)
 
@@ -106,10 +120,22 @@ class MainActivity : ComponentActivity() {
         viewModel.refreshNetworkAndCompanionStatus()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            viewModel.onMemoryPressure()
+        }
+    }
+
     override fun onDestroy() {
         if (isFinishing) {
-            // Wipe all session cookies, cache, storage & WebStorage automatically on exit
-            PrivacyWebViewClient.wipeWebViewSession(null, applicationContext)
+            val hadWebViews = viewModel.tabManager.activeWebViewCount > 0
+            viewModel.tabManager.destroyAllWebViews()
+            PrivacyWebViewClient.wipeWebViewSession(
+                webView = null,
+                context = applicationContext,
+                initializeWebViewIfNeeded = hadWebViews,
+            )
         }
         super.onDestroy()
     }
@@ -130,11 +156,131 @@ class MainActivity : ComponentActivity() {
 private fun CinderBrowserApp(viewModel: BrowserViewModel) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val tabs by viewModel.tabs.collectAsStateWithLifecycle()
+    val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
+    val historyEntries by viewModel.historyEntries.collectAsStateWithLifecycle()
     val detectedMedia by viewModel.detectedMedia.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var pendingDownloadItem by remember { mutableStateOf<DetectedMediaItem?>(null) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val webViewContainer = remember {
+        FrameLayout(context).apply {
+            setBackgroundColor(AndroidColor.parseColor("#090C10"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+    }
+
+    val createTabWebView: (BrowserTab) -> WebView = remember(viewModel, context) {
+        { tab ->
+            WebView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                )
+                setBackgroundColor(AndroidColor.parseColor("#090C10"))
+                PrivacyWebViewClient.configureZeroTraceWebView(
+                    webView = this,
+                    userAgent = viewModel.proxyManager.currentUserAgent.value,
+                    javaScriptEnabled = viewModel.uiState.value.isJavaScriptEnabled,
+                )
+                webViewClient = PrivacyWebViewClient(
+                    context = context,
+                    isAdBlockEnabled = { viewModel.uiState.value.isAdBlockEnabled },
+                    isSafeModeEnabled = { viewModel.tabManager.getTab(tab.id)?.isSafeModeEnabled ?: false },
+                    mediaSniffer = viewModel.mediaSniffer,
+                    onBlockedIncrement = { viewModel.onBlockedIncrement() },
+                    onPageStartedCallback = { url -> viewModel.onTabPageStarted(tab.id, url) },
+                    onPageFinishedCallback = { url, title ->
+                        viewModel.onTabPageFinished(tab.id, url, title)
+                    },
+                    onInternalNavigation = { url -> viewModel.handleInternalNavigation(tab.id, url) },
+                    onExternalAppLaunched = { msg -> viewModel.notifyMessage(msg) },
+                    onSslWarning = { host -> viewModel.onSslWarning(host) },
+                )
+                webChromeClient = object : WebChromeClient() {
+                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                        viewModel.onTabProgressChanged(tab.id, newProgress)
+                    }
+
+                    override fun onPermissionRequest(request: PermissionRequest?) {
+                        request?.deny()
+                        viewModel.notifyMessage("Blocked site camera/mic permission request")
+                    }
+
+                    override fun onGeolocationPermissionsShowPrompt(
+                        origin: String?,
+                        callback: GeolocationPermissions.Callback?,
+                    ) {
+                        callback?.invoke(origin, false, false)
+                    }
+
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: android.os.Message?,
+                    ): Boolean = false
+
+                    override fun onJsAlert(
+                        view: WebView?,
+                        url: String?,
+                        message: String?,
+                        result: JsResult?,
+                    ): Boolean {
+                        if (viewModel.tabManager.getTab(tab.id)?.isSafeModeEnabled == true) {
+                            result?.cancel()
+                            return true
+                        }
+                        return super.onJsAlert(view, url, message, result)
+                    }
+
+                    override fun onJsConfirm(
+                        view: WebView?,
+                        url: String?,
+                        message: String?,
+                        result: JsResult?,
+                    ): Boolean {
+                        if (viewModel.tabManager.getTab(tab.id)?.isSafeModeEnabled == true) {
+                            result?.cancel()
+                            return true
+                        }
+                        return super.onJsConfirm(view, url, message, result)
+                    }
+                }
+            }
+        }
+    }
+
+    // Mount active tab's WebView from LRU pool only when browsing; keep Home ultra-fast
+    LaunchedEffect(activeTabId) {
+        val activeTab = viewModel.tabManager.getTab(activeTabId)
+        val existingWebView = viewModel.tabManager.getActiveWebView(activeTabId)
+        if (activeTab == null || (activeTab.isHome && existingWebView == null)) {
+            webViewContainer.removeAllViews()
+            return@LaunchedEffect
+        }
+
+        val (wv, wasRecreated) = viewModel.tabManager.getOrCreateWebView(activeTabId, createTabWebView)
+        if (wv.parent !== webViewContainer) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            webViewContainer.removeAllViews()
+            webViewContainer.addView(wv)
+        }
+        wv.onResume()
+
+        if (wasRecreated && !activeTab.isHome) {
+            if (activeTab.url.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)) {
+                viewModel.submitInput(activeTab.url)
+            } else if (activeTab.url.startsWith("http://", ignoreCase = true) ||
+                activeTab.url.startsWith("https://", ignoreCase = true)
+            ) {
+                wv.loadUrl(activeTab.url, PrivacyWebViewClient.privacyHeaders())
+            }
+        }
+    }
 
     val legacyStorageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -178,247 +324,271 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
         }
     }
 
-    LaunchedEffect(webViewRef) {
-        val wv = webViewRef ?: return@LaunchedEffect
+    // Drive active/targeted tab WebView commands cleanly from ViewModel
+    LaunchedEffect(Unit) {
         viewModel.commands.collect { command ->
             when (command) {
-                is BrowserCommand.LoadUrl -> wv.loadUrl(command.url, command.headers)
-                is BrowserCommand.LoadHtml -> wv.loadDataWithBaseURL(
-                    command.baseUrl,
-                    command.html,
-                    "text/html",
-                    "UTF-8",
-                    null,
-                )
-                is BrowserCommand.EvaluateJs -> wv.evaluateJavascript(command.script, null)
-                BrowserCommand.GoBack -> wv.goBack()
-                BrowserCommand.GoForward -> wv.goForward()
-                BrowserCommand.Reload -> wv.reload()
-                BrowserCommand.StopLoading -> wv.stopLoading()
-                is BrowserCommand.UpdateUserAgent -> wv.settings.userAgentString = command.userAgent
-                is BrowserCommand.UpdateJavaScript -> wv.settings.javaScriptEnabled = command.enabled
-                BrowserCommand.WipeWebView -> PrivacyWebViewClient.wipeWebViewSession(wv, context)
+                is BrowserCommand.LoadUrl -> {
+                    val (wv, _) = viewModel.tabManager.getOrCreateWebView(command.tabId, createTabWebView)
+                    if (command.tabId == viewModel.tabManager.activeTabId.value && wv.parent !== webViewContainer) {
+                        (wv.parent as? ViewGroup)?.removeView(wv)
+                        webViewContainer.removeAllViews()
+                        webViewContainer.addView(wv)
+                    }
+                    wv.loadUrl(command.url, command.headers)
+                }
+                is BrowserCommand.LoadHtml -> {
+                    val (wv, _) = viewModel.tabManager.getOrCreateWebView(command.tabId, createTabWebView)
+                    if (command.tabId == viewModel.tabManager.activeTabId.value && wv.parent !== webViewContainer) {
+                        (wv.parent as? ViewGroup)?.removeView(wv)
+                        webViewContainer.removeAllViews()
+                        webViewContainer.addView(wv)
+                    }
+                    wv.loadDataWithBaseURL(command.baseUrl, command.html, "text/html", "UTF-8", null)
+                }
+                is BrowserCommand.EvaluateJs -> {
+                    viewModel.tabManager.getActiveWebView(command.tabId)
+                        ?.evaluateJavascript(command.script, null)
+                }
+                is BrowserCommand.GoBack -> viewModel.tabManager.getActiveWebView(command.tabId)?.goBack()
+                is BrowserCommand.GoForward -> viewModel.tabManager.getActiveWebView(command.tabId)?.goForward()
+                is BrowserCommand.Reload -> viewModel.tabManager.getActiveWebView(command.tabId)?.reload()
+                is BrowserCommand.StopLoading -> viewModel.tabManager.getActiveWebView(command.tabId)?.stopLoading()
+                is BrowserCommand.UpdateUserAgent -> {
+                    viewModel.tabManager.getActiveWebView(viewModel.tabManager.activeTabId.value)
+                        ?.settings?.userAgentString = command.userAgent
+                }
+                is BrowserCommand.UpdateJavaScript -> {
+                    viewModel.tabManager.getActiveWebView(viewModel.tabManager.activeTabId.value)
+                        ?.settings?.javaScriptEnabled = command.enabled
+                }
+                BrowserCommand.WipeWebViews -> {
+                    webViewContainer.removeAllViews()
+                    PrivacyWebViewClient.wipeWebViewSession(null, context)
+                }
             }
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            viewModel.attachWebView(null)
-        }
-    }
-
-    BackHandler(enabled = uiState.showMediaSheet || uiState.showNetworkDrawer || !uiState.isHomeVisible) {
+    BackHandler(
+        enabled = uiState.showTabSwitcher ||
+            uiState.showHistoryScreen ||
+            uiState.showMediaSheet ||
+            uiState.showNetworkDrawer ||
+            !uiState.isHomeVisible,
+    ) {
         when {
+            uiState.showTabSwitcher -> viewModel.setShowTabSwitcher(false)
+            uiState.showHistoryScreen -> viewModel.setShowHistoryScreen(false)
             uiState.showMediaSheet -> viewModel.setShowMediaSheet(false)
             uiState.showNetworkDrawer -> viewModel.setShowNetworkDrawer(false)
             !uiState.isHomeVisible -> viewModel.goBack()
         }
     }
 
-    Scaffold(
-        containerColor = VoidBlack,
-        snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = SlateContainerHigh,
-                    contentColor = TextPrimary,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.padding(horizontal = 12.dp),
+    val groupedHistory = remember(historyEntries, uiState.historySearchQuery) {
+        viewModel.historyManager.groupAndFilter(uiState.historySearchQuery)
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = VoidBlack,
+            snackbarHost = {
+                SnackbarHost(hostState = snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        containerColor = SlateContainerHigh,
+                        contentColor = TextPrimary,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            },
+            topBar = {
+                BrowserTopBar(
+                    addressText = uiState.addressText,
+                    isHomeVisible = uiState.isHomeVisible,
+                    isSecureHttps = uiState.isSecureHttps,
+                    isLoading = uiState.isLoading,
+                    loadProgress = uiState.loadProgress,
+                    routeStatus = uiState.routeStatus,
+                    isDohActive = uiState.isDohActive,
+                    isSafeModeEnabled = uiState.isSafeModeEnabled,
+                    tabCount = tabs.size,
+                    mediaCount = detectedMedia.size,
+                    onAddressChange = viewModel::onAddressTextChanged,
+                    onSubmit = viewModel::submitInput,
+                    onNetworkDotClick = { viewModel.setShowNetworkDrawer(true) },
+                    onTabBadgeClick = { viewModel.setShowTabSwitcher(true) },
+                    onMediaBadgeClick = { viewModel.setShowMediaSheet(true) },
+                    onBurnClick = viewModel::burnSession,
                 )
-            }
-        },
-        topBar = {
-            BrowserTopBar(
-                addressText = uiState.addressText,
-                isHomeVisible = uiState.isHomeVisible,
-                isSecureHttps = uiState.isSecureHttps,
-                isLoading = uiState.isLoading,
-                loadProgress = uiState.loadProgress,
-                routeStatus = uiState.routeStatus,
-                isDohActive = uiState.isDohActive,
-                isSafeModeEnabled = uiState.isSafeModeEnabled,
-                mediaCount = detectedMedia.size,
-                onAddressChange = viewModel::onAddressTextChanged,
-                onSubmit = viewModel::submitInput,
-                onNetworkDotClick = { viewModel.setShowNetworkDrawer(true) },
-                onMediaBadgeClick = { viewModel.setShowMediaSheet(true) },
-                onBurnClick = viewModel::burnSession,
-            )
-        },
-        bottomBar = {
-            BrowserBottomBar(
-                canGoBack = uiState.canGoBack,
-                canGoForward = uiState.canGoForward,
-                isHomeVisible = uiState.isHomeVisible,
-                isLoading = uiState.isLoading,
-                isAdBlockEnabled = uiState.isAdBlockEnabled,
-                isSafeModeEnabled = uiState.isSafeModeEnabled,
-                blockedCount = uiState.blockedCount,
-                onBack = viewModel::goBack,
-                onForward = viewModel::goForward,
-                onReloadOrStop = viewModel::reloadOrStop,
-                onHome = viewModel::goHome,
-                onToggleSafeMode = viewModel::toggleSafeMode,
-                onToggleAdBlock = viewModel::toggleAdBlock,
-                onOpenSettings = { viewModel.setShowNetworkDrawer(true) },
-            )
-        },
-        modifier = Modifier
-            .fillMaxSize()
-            .imePadding(),
-    ) { innerPadding ->
-        Box(
+            },
+            bottomBar = {
+                BrowserBottomBar(
+                    canGoBack = uiState.canGoBack,
+                    canGoForward = uiState.canGoForward,
+                    isHomeVisible = uiState.isHomeVisible,
+                    isLoading = uiState.isLoading,
+                    isAdBlockEnabled = uiState.isAdBlockEnabled,
+                    isSafeModeEnabled = uiState.isSafeModeEnabled,
+                    blockedCount = uiState.blockedCount,
+                    onBack = viewModel::goBack,
+                    onForward = viewModel::goForward,
+                    onReloadOrStop = viewModel::reloadOrStop,
+                    onHome = viewModel::goHome,
+                    onToggleSafeMode = viewModel::toggleSafeMode,
+                    onToggleAdBlock = viewModel::toggleAdBlock,
+                    onOpenHistory = { viewModel.setShowHistoryScreen(true) },
+                    onOpenSettings = { viewModel.setShowNetworkDrawer(true) },
+                )
+            },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .background(VoidBlack),
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        setBackgroundColor(AndroidColor.parseColor("#090C10"))
-                        PrivacyWebViewClient.configureZeroTraceWebView(
-                            webView = this,
-                            userAgent = uiState.userAgentValue,
-                            javaScriptEnabled = uiState.isJavaScriptEnabled,
-                        )
-                        webViewClient = PrivacyWebViewClient(
-                            context = ctx,
-                            isAdBlockEnabled = { viewModel.uiState.value.isAdBlockEnabled },
-                            isSafeModeEnabled = { viewModel.uiState.value.isSafeModeEnabled },
-                            mediaSniffer = viewModel.mediaSniffer,
-                            onBlockedIncrement = { viewModel.onBlockedIncrement() },
-                            onPageStartedCallback = { url -> viewModel.onPageStarted(url) },
-                            onPageFinishedCallback = { url, title ->
-                                viewModel.onPageFinished(url, title)
-                            },
-                            onInternalNavigation = { url -> viewModel.handleInternalNavigation(url) },
-                            onExternalAppLaunched = { msg -> viewModel.notifyMessage(msg) },
-                            onSslWarning = { host -> viewModel.onSslWarning(host) },
-                        )
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                viewModel.onProgressChanged(newProgress)
-                            }
-
-                            // Automatically deny all untrusted hardware/media permission prompts
-                            override fun onPermissionRequest(request: PermissionRequest?) {
-                                request?.deny()
-                                viewModel.notifyMessage("Blocked site camera/mic permission request")
-                            }
-
-                            // Automatically deny all geolocation prompts
-                            override fun onGeolocationPermissionsShowPrompt(
-                                origin: String?,
-                                callback: GeolocationPermissions.Callback?,
-                            ) {
-                                callback?.invoke(origin, false, false)
-                            }
-                        }
-                        viewModel.attachWebView(this)
-                        webViewRef = this
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            // Zero-Trace Home Overlay
-            AnimatedVisibility(
-                visible = uiState.isHomeVisible,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(160)),
+                .imePadding(),
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .background(VoidBlack),
             ) {
-                ZeroTraceHomeScreen(
-                    uiState = uiState,
-                    onSubmitQuery = viewModel::submitInput,
-                    onOpenNetworkDrawer = { viewModel.setShowNetworkDrawer(true) },
-                    onToggleAdBlock = viewModel::toggleAdBlock,
-                    onRotateUserAgent = viewModel::rotateUserAgent,
+                AndroidView(
+                    factory = { webViewContainer },
+                    modifier = Modifier.fillMaxSize(),
                 )
-            }
 
-            // Meta-Search Aggregator In-Flight Overlay (initial query only; pagination appends inline)
-            AnimatedVisibility(
-                visible = uiState.isSearching,
-                enter = fadeIn(tween(150)),
-                exit = fadeOut(tween(150)),
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(VoidBlack.copy(alpha = 0.94f)),
+                AnimatedVisibility(
+                    visible = uiState.isHomeVisible,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(160)),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.padding(24.dp),
+                    ZeroTraceHomeScreen(
+                        uiState = uiState,
+                        onSubmitQuery = viewModel::submitInput,
+                        onOpenNetworkDrawer = { viewModel.setShowNetworkDrawer(true) },
+                        onToggleAdBlock = viewModel::toggleAdBlock,
+                        onRotateUserAgent = viewModel::rotateUserAgent,
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = uiState.isSearching,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(150)),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(VoidBlack.copy(alpha = 0.94f)),
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.padding(24.dp),
                         ) {
-                            CircularProgressIndicator(
-                                color = CyberMint,
-                                strokeWidth = 3.dp,
-                                modifier = Modifier.size(34.dp),
-                            )
-                            Spacer(modifier = Modifier.height(14.dp))
-                            Text(
-                                text = "Querying DDG + Mojeek",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Zero cookies • ${uiState.routeBadge}",
-                                style = MaterialTheme.typography.labelSmall.copy(color = CyberMint),
-                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    color = CyberMint,
+                                    strokeWidth = 3.dp,
+                                    modifier = Modifier.size(34.dp),
+                                )
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = "Querying DDG + Mojeek",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Zero cookies • ${uiState.routeBadge}",
+                                    style = MaterialTheme.typography.labelSmall.copy(color = CyberMint),
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
 
-            // Dramatic Ember Wipe Animation Overlay
-            AnimatedVisibility(
-                visible = uiState.isBurning,
-                enter = fadeIn(tween(140)),
-                exit = fadeOut(tween(240)),
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    VoidBlack.copy(alpha = 0.96f),
-                                    EmberCoral.copy(alpha = 0.32f),
-                                    VoidBlack.copy(alpha = 0.96f),
-                                ),
+        // Full-Screen Chrome-Style 2-Column Grid Tab Switcher
+        AnimatedVisibility(
+            visible = uiState.showTabSwitcher,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150)),
+        ) {
+            TabSwitcherScreen(
+                tabs = tabs,
+                activeTabId = activeTabId,
+                activeWebViewCount = viewModel.tabManager.activeWebViewCount,
+                onDismiss = { viewModel.setShowTabSwitcher(false) },
+                onSelectTab = viewModel::selectTab,
+                onCloseTab = viewModel::closeTab,
+                onNewTab = viewModel::createNewTab,
+                onCloseAllTabs = viewModel::closeAllTabs,
+            )
+        }
+
+        // Full-Screen Chrome-Style History Screen
+        AnimatedVisibility(
+            visible = uiState.showHistoryScreen,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150)),
+        ) {
+            HistoryScreen(
+                groupedHistory = groupedHistory,
+                totalHistoryCount = historyEntries.size,
+                searchQuery = uiState.historySearchQuery,
+                countForRange = { range -> viewModel.historyManager.countInRange(range) },
+                onSearchQueryChange = viewModel::onHistorySearchQueryChange,
+                onDismiss = { viewModel.setShowHistoryScreen(false) },
+                onOpenEntry = viewModel::openHistoryEntry,
+                onDeleteEntry = viewModel::deleteHistoryEntry,
+                onClearBrowsingData = viewModel::clearBrowsingData,
+            )
+        }
+
+        // Dramatic Ember Wipe Animation Overlay
+        AnimatedVisibility(
+            visible = uiState.isBurning,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(240)),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                VoidBlack.copy(alpha = 0.96f),
+                                EmberCoral.copy(alpha = 0.32f),
+                                VoidBlack.copy(alpha = 0.96f),
                             ),
                         ),
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.Rounded.LocalFireDepartment,
-                            contentDescription = "Burning session",
-                            tint = EmberCoral,
-                            modifier = Modifier.size(64.dp),
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "Wiping Session…",
-                            style = MaterialTheme.typography.headlineSmall.copy(color = EmberCoral),
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "RAM • COOKIES • STORAGE • HISTORY",
-                            style = MaterialTheme.typography.labelSmall.copy(color = TextPrimary),
-                        )
-                    }
+                    ),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Rounded.LocalFireDepartment,
+                        contentDescription = "Burning session",
+                        tint = EmberCoral,
+                        modifier = Modifier.size(64.dp),
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Wiping Session…",
+                        style = MaterialTheme.typography.headlineSmall.copy(color = EmberCoral),
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "TABS • HISTORY • COOKIES • CACHE",
+                        style = MaterialTheme.typography.labelSmall.copy(color = TextPrimary),
+                    )
                 }
             }
         }

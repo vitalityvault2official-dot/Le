@@ -293,17 +293,17 @@ class PrivacyWebViewClient(
         private val EXTERNAL_APP_RULES = listOf(
             ExternalAppRule(
                 label = "Instagram",
-                domains = setOf("instagram.com"),
+                domains = setOf("instagram.com", "instagr.am"),
                 packages = listOf("com.instagram.android"),
             ),
             ExternalAppRule(
                 label = "Facebook",
-                domains = setOf("facebook.com", "fb.com", "m.facebook.com"),
+                domains = setOf("facebook.com", "fb.com", "m.facebook.com", "fb.watch"),
                 packages = listOf("com.facebook.katana", "com.facebook.lite"),
             ),
             ExternalAppRule(
                 label = "Telegram",
-                domains = setOf("t.me", "telegram.me"),
+                domains = setOf("t.me", "telegram.me", "telegram.org"),
                 packages = listOf("org.telegram.messenger"),
             ),
             ExternalAppRule(
@@ -397,8 +397,16 @@ class PrivacyWebViewClient(
         /**
          * Immediately destroys all WebView RAM cache, session cookies, WebStorage,
          * IndexedDB, history, SSL preferences, and residual app_webview directories.
+         *
+         * When [initializeWebViewIfNeeded] is false (e.g., cold launch before any page
+         * is opened), residual storage files are scrubbed directly on disk without booting
+         * Chromium's AwBrowserProcess on the Home screen.
          */
-        fun wipeWebViewSession(webView: WebView?, context: Context) {
+        fun wipeWebViewSession(
+            webView: WebView?,
+            context: Context,
+            initializeWebViewIfNeeded: Boolean = true,
+        ) {
             try {
                 webView?.apply {
                     stopLoading()
@@ -413,24 +421,29 @@ class PrivacyWebViewClient(
                 // Safe guard against detached WebView states
             }
 
-            try {
-                val cookieManager = CookieManager.getInstance()
-                cookieManager.removeAllCookies(null)
-                cookieManager.removeSessionCookies(null)
-                cookieManager.flush()
-            } catch (_: Exception) {
-                // Ignore
+            if (initializeWebViewIfNeeded || webView != null) {
+                try {
+                    val cookieManager = CookieManager.getInstance()
+                    cookieManager.removeAllCookies(null)
+                    cookieManager.removeSessionCookies(null)
+                    cookieManager.flush()
+                } catch (_: Exception) {
+                    // Ignore
+                }
+
+                try {
+                    WebStorage.getInstance().deleteAllData()
+                } catch (_: Exception) {
+                    // Ignore
+                }
             }
 
-            try {
-                WebStorage.getInstance().deleteAllData()
-            } catch (_: Exception) {
-                // Ignore
-            }
+            // Never delete cacheDir or cacheDir/WebView itself — Chromium's AwBrowserProcess
+            // requires cache/WebView to remain a valid directory for Crashpad/minidump startup.
+            clearCachePreservingWebView(context)
 
             val dataDir = context.applicationInfo.dataDir
-            val dirsAndFilesToClean = listOf(
-                context.cacheDir,
+            val storageTargetsToClean = listOf(
                 File(dataDir, "app_webview/Cache"),
                 File(dataDir, "app_webview/Code Cache"),
                 File(dataDir, "app_webview/Local Storage"),
@@ -444,11 +457,42 @@ class PrivacyWebViewClient(
                 File(dataDir, "app_webview/Default/Session Storage"),
                 File(dataDir, "app_webview/Default/IndexedDB"),
             )
-            dirsAndFilesToClean.forEach { target ->
+            storageTargetsToClean.forEach { target ->
                 runCatching {
                     if (target.exists()) {
                         target.deleteRecursively()
                     }
+                }
+            }
+        }
+
+        /**
+         * Safely clears app cache files without deleting `cacheDir` itself or Chromium's
+         * `cacheDir/WebView` directory structure (which causes AwBrowserProcess startup crashes).
+         */
+        fun clearCachePreservingWebView(context: Context) {
+            runCatching {
+                val cacheRoot = context.cacheDir
+                if (!cacheRoot.exists()) {
+                    cacheRoot.mkdirs()
+                }
+                cacheRoot.listFiles()?.forEach { child ->
+                    if (child.name == "WebView" || child.name == "webview") {
+                        // Clean only WebView's HTTP/Code cache children, leaving Crashpad/internal dirs intact
+                        listOf("Default/HTTP Cache", "Default/Code Cache", "HTTP Cache", "Code Cache")
+                            .forEach { sub ->
+                                val subDir = File(child, sub)
+                                if (subDir.exists()) {
+                                    subDir.listFiles()?.forEach { it.deleteRecursively() }
+                                }
+                            }
+                    } else {
+                        child.deleteRecursively()
+                    }
+                }
+                val webViewCacheDir = File(cacheRoot, "WebView")
+                if (!webViewCacheDir.exists()) {
+                    webViewCacheDir.mkdirs()
                 }
             }
         }

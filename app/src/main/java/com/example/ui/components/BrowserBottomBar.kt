@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Refresh
@@ -62,6 +63,7 @@ fun BrowserBottomBar(
     onHome: () -> Unit,
     onToggleSafeMode: () -> Unit,
     onToggleAdBlock: () -> Unit,
+    onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val shieldBg by animateColorAsState(
@@ -118,7 +120,7 @@ fun BrowserBottomBar(
                         } else {
                             TextMuted.copy(alpha = 0.45f)
                         },
-                        modifier = Modifier.size(21.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
 
@@ -135,7 +137,7 @@ fun BrowserBottomBar(
                         } else {
                             TextMuted.copy(alpha = 0.45f)
                         },
-                        modifier = Modifier.size(21.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
 
@@ -157,11 +159,11 @@ fun BrowserBottomBar(
                             },
                         ),
                         tint = if (isHomeVisible) CyberMint else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(21.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
 
-                // Safe / Reader Mode Toggle Button
+                // Safe / Reader Mode Toggle
                 IconButton(
                     onClick = onToggleSafeMode,
                     modifier = Modifier.testTag("safe_mode_toggle_button"),
@@ -169,23 +171,19 @@ fun BrowserBottomBar(
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(34.dp)
-                            .background(safeBg, RoundedCornerShape(10.dp)),
+                            .size(32.dp)
+                            .background(safeBg, RoundedCornerShape(9.dp)),
                     ) {
                         Icon(
-                            imageVector = if (isSafeModeEnabled) {
-                                Icons.Rounded.MenuBook
-                            } else {
-                                Icons.Outlined.MenuBook
-                            },
+                            imageVector = if (isSafeModeEnabled) Icons.Rounded.MenuBook else Icons.Outlined.MenuBook,
                             contentDescription = stringResource(R.string.safe_mode_toggle),
                             tint = safeTint,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(17.dp),
                         )
                     }
                 }
 
-                // AdBlock Shield Toggle with live blocked counter pill
+                // AdBlock Shield Toggle
                 IconButton(
                     onClick = onToggleAdBlock,
                     modifier = Modifier.testTag("adblock_toggle_button"),
@@ -194,14 +192,14 @@ fun BrowserBottomBar(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(34.dp)
-                                .background(shieldBg, RoundedCornerShape(10.dp)),
+                                .size(32.dp)
+                                .background(shieldBg, RoundedCornerShape(9.dp)),
                         ) {
                             Icon(
                                 imageVector = if (isAdBlockEnabled) Icons.Rounded.Shield else Icons.Outlined.Shield,
                                 contentDescription = stringResource(R.string.adblock_toggle),
                                 tint = shieldTint,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(17.dp),
                             )
                         }
                         if (isAdBlockEnabled && blockedCount > 0L) {
@@ -210,21 +208,34 @@ fun BrowserBottomBar(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .offset(x = 6.dp, y = (-4).dp)
-                                    .height(16.dp)
+                                    .height(15.dp)
                                     .clip(CircleShape)
                                     .background(CyberMint)
-                                    .padding(horizontal = 4.dp),
+                                    .padding(horizontal = 3.dp),
                             ) {
                                 Text(
                                     text = if (blockedCount > 99) "99+" else blockedCount.toString(),
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = MaterialTheme.colorScheme.background,
-                                        fontSize = 9.sp,
+                                        fontSize = 8.sp,
                                     ),
                                 )
                             }
                         }
                     }
+                }
+
+                // Chrome-Style History Button
+                IconButton(
+                    onClick = onOpenHistory,
+                    modifier = Modifier.testTag("nav_history_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.History,
+                        contentDescription = stringResource(R.string.nav_history),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
 
                 IconButton(
@@ -235,7 +246,7 @@ fun BrowserBottomBar(
                         imageVector = Icons.Outlined.Tune,
                         contentDescription = stringResource(R.string.nav_settings),
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(21.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }

@@ -9,6 +9,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.RouteStatus
+import com.example.TabManager
 import com.example.ui.theme.CyberMint
 import com.example.ui.theme.CyberMintDim
 import com.example.ui.theme.EmberCoral
@@ -86,10 +88,12 @@ fun BrowserTopBar(
     routeStatus: RouteStatus,
     isDohActive: Boolean,
     isSafeModeEnabled: Boolean,
+    tabCount: Int,
     mediaCount: Int,
     onAddressChange: (String) -> Unit,
     onSubmit: (String) -> Unit,
     onNetworkDotClick: () -> Unit,
+    onTabBadgeClick: () -> Unit,
     onMediaBadgeClick: () -> Unit,
     onBurnClick: () -> Unit,
 ) {
@@ -97,7 +101,6 @@ fun BrowserTopBar(
     var isFocused by remember { mutableStateOf(false) }
 
     val isTunnelRouted = routeStatus != RouteStatus.DIRECT
-    // Green = Proxy/VPN Active; Orange = Direct DoH; Gray = System DNS
     val statusDotColor by animateColorAsState(
         targetValue = when {
             isTunnelRouted -> CyberMint
@@ -134,6 +137,8 @@ fun BrowserTopBar(
         label = "urlBorderColor",
     )
 
+    val tabBadgeText = TabManager.formatTabBadge(tabCount)
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth(),
@@ -147,7 +152,7 @@ fun BrowserTopBar(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
             ) {
                 // Real-time Connection Badge (Green = Proxy/VPN Active, Orange = Direct DoH)
                 val statusDescription = when {
@@ -160,33 +165,33 @@ fun BrowserTopBar(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .height(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .clickable(onClick = onNetworkDotClick)
                         .semantics { contentDescription = statusDescription }
-                        .padding(horizontal = 4.dp)
+                        .padding(horizontal = 2.dp)
                         .testTag("network_status_dot"),
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(9.dp),
                         color = statusDotColor.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, statusDotColor.copy(alpha = 0.42f)),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(6.dp)
                                     .alpha(if (isTunnelRouted || isDohActive) pulseAlpha else 0.7f)
                                     .background(statusDotColor, CircleShape),
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
                                 text = statusLabel,
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     color = statusDotColor,
-                                    fontSize = 9.sp,
+                                    fontSize = 8.sp,
                                 ),
                             )
                         }
@@ -200,13 +205,13 @@ fun BrowserTopBar(
                     border = BorderStroke(1.dp, borderColor),
                     modifier = Modifier
                         .weight(1f)
-                        .height(44.dp),
+                        .height(42.dp),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 9.dp),
                     ) {
                         Icon(
                             imageVector = when {
@@ -220,10 +225,10 @@ fun BrowserTopBar(
                                 isSecureHttps -> CyberMint
                                 else -> EmberCoral
                             },
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                         )
 
-                        Spacer(modifier = Modifier.width(7.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
 
                         Box(
                             contentAlignment = Alignment.CenterStart,
@@ -234,6 +239,7 @@ fun BrowserTopBar(
                                     text = stringResource(R.string.search_hint),
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         color = TextMuted,
+                                        fontSize = 12.sp,
                                     ),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -245,7 +251,7 @@ fun BrowserTopBar(
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.labelLarge.copy(
                                     color = TextPrimary,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.sp,
                                 ),
                                 cursorBrush = SolidColor(CyberMint),
                                 keyboardOptions = KeyboardOptions(
@@ -269,16 +275,16 @@ fun BrowserTopBar(
                         if (isSafeModeEnabled && !isFocused) {
                             Spacer(modifier = Modifier.width(4.dp))
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
+                                shape = RoundedCornerShape(5.dp),
                                 color = CyberMintDim,
                             ) {
                                 Text(
                                     text = "SAFE",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = CyberMint,
-                                        fontSize = 8.sp,
+                                        fontSize = 7.sp,
                                     ),
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                                 )
                             }
                         }
@@ -299,7 +305,30 @@ fun BrowserTopBar(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(2.dp))
+                // Chrome-Style Tab Counter Badge Button (exact 1..99, then "99+")
+                IconButton(
+                    onClick = onTabBadgeClick,
+                    modifier = Modifier.testTag("tab_counter_button"),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(26.dp)
+                            .border(
+                                width = 1.6.dp,
+                                color = if (tabCount > 99) CyberMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                                shape = RoundedCornerShape(7.dp),
+                            ),
+                    ) {
+                        Text(
+                            text = tabBadgeText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = if (tabCount > 99) CyberMint else TextPrimary,
+                                fontSize = if (tabBadgeText.length >= 3) 8.sp else 10.sp,
+                            ),
+                        )
+                    }
+                }
 
                 // Detected Media Downloads Badge Button
                 IconButton(
@@ -310,17 +339,17 @@ fun BrowserTopBar(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(32.dp)
                                 .background(
                                     if (mediaCount > 0) IceCyanDim else SlateContainer,
-                                    RoundedCornerShape(10.dp),
+                                    RoundedCornerShape(9.dp),
                                 ),
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Download,
                                 contentDescription = stringResource(R.string.detected_media),
                                 tint = if (mediaCount > 0) IceCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                         if (mediaCount > 0) {
@@ -329,7 +358,7 @@ fun BrowserTopBar(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .offset(x = 5.dp, y = (-4).dp)
-                                    .height(17.dp)
+                                    .height(16.dp)
                                     .clip(CircleShape)
                                     .background(IceCyan)
                                     .padding(horizontal = 4.dp),
@@ -338,7 +367,7 @@ fun BrowserTopBar(
                                     text = if (mediaCount > 99) "99+" else mediaCount.toString(),
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = MaterialTheme.colorScheme.background,
-                                        fontSize = 9.sp,
+                                        fontSize = 8.sp,
                                     ),
                                 )
                             }
@@ -357,14 +386,14 @@ fun BrowserTopBar(
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(34.dp)
-                            .background(EmberCoralDim, RoundedCornerShape(10.dp)),
+                            .size(32.dp)
+                            .background(EmberCoralDim, RoundedCornerShape(9.dp)),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.LocalFireDepartment,
                             contentDescription = stringResource(R.string.burn_session),
                             tint = EmberCoral,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }

@@ -1,6 +1,8 @@
 package com.example
 
 import android.app.Application
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -28,7 +31,7 @@ data class BrowserUiState(
     val isHomeVisible: Boolean = true,
     val addressText: String = "",
     val currentUrl: String = MetaSearchEngine.INTERNAL_HOME_URL,
-    val pageTitle: String = "Cinder",
+    val pageTitle: String = "New Tab",
     val isLoading: Boolean = false,
     val loadProgress: Float = 0f,
     val isSecureHttps: Boolean = true,
@@ -47,6 +50,9 @@ data class BrowserUiState(
     val isOrbotInstalled: Boolean = false,
     val showMediaSheet: Boolean = false,
     val showNetworkDrawer: Boolean = false,
+    val showTabSwitcher: Boolean = false,
+    val showHistoryScreen: Boolean = false,
+    val historySearchQuery: String = "",
     val isBurning: Boolean = false,
     val isSearching: Boolean = false,
     val isLoadingMoreResults: Boolean = false,
@@ -73,28 +79,32 @@ data class BrowserUiState(
 }
 
 sealed class BrowserCommand {
-    data class LoadUrl(val url: String, val headers: Map<String, String>) : BrowserCommand()
-    data class LoadHtml(val baseUrl: String, val html: String) : BrowserCommand()
-    data class EvaluateJs(val script: String) : BrowserCommand()
-    data object GoBack : BrowserCommand()
-    data object GoForward : BrowserCommand()
-    data object Reload : BrowserCommand()
-    data object StopLoading : BrowserCommand()
+    data class LoadUrl(val tabId: String, val url: String, val headers: Map<String, String>) : BrowserCommand()
+    data class LoadHtml(val tabId: String, val baseUrl: String, val html: String) : BrowserCommand()
+    data class EvaluateJs(val tabId: String, val script: String) : BrowserCommand()
+    data class GoBack(val tabId: String) : BrowserCommand()
+    data class GoForward(val tabId: String) : BrowserCommand()
+    data class Reload(val tabId: String) : BrowserCommand()
+    data class StopLoading(val tabId: String) : BrowserCommand()
     data class UpdateUserAgent(val userAgent: String) : BrowserCommand()
     data class UpdateJavaScript(val enabled: Boolean) : BrowserCommand()
-    data object WipeWebView : BrowserCommand()
+    data object WipeWebViews : BrowserCommand()
 }
 
 /**
- * Ephemeral in-memory ViewModel for Cinder.
- * Keeps a consistent session User-Agent for CAPTCHA compatibility and wipes
- * all browsing state, cookies, cache, storage, and search cursors on Burn/Exit.
+ * Ephemeral ViewModel integrating:
+ * - Unlimited (99+) tabs via TabManager's LRU active WebView pool
+ * - Chrome-style session HistoryManager with selective Clear Browsing Data
+ * - Infinite-scroll meta-search, Safe View DOM cleaner, DoH/Proxy, and media sniffer
+ * - One-tap Burn / Wipe Session clearing all tabs, history, cookies, cache, and WebStorage
  */
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
 
     val proxyManager = ProxyManager(application.applicationContext)
     val metaSearchEngine = MetaSearchEngine(proxyManager)
     val mediaSniffer = MediaSniffer(application.applicationContext, proxyManager, viewModelScope)
+    val tabManager = TabManager(maxActiveWebViews = TabManager.DEFAULT_MAX_ACTIVE_WEBVIEWS)
+    val historyManager = HistoryManager()
 
     private val _uiState = MutableStateFlow(
         BrowserUiState(
@@ -107,19 +117,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     )
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
+    val tabs: StateFlow<List<BrowserTab>> = tabManager.tabs
+    val activeTabId: StateFlow<String> = tabManager.activeTabId
+    val historyEntries: StateFlow<List<HistoryEntry>> = historyManager.entries
     val detectedMedia: StateFlow<List<DetectedMediaItem>> = mediaSniffer.items
 
-    private val _commands = MutableSharedFlow<BrowserCommand>(extraBufferCapacity = 24)
+    private val _commands = MutableSharedFlow<BrowserCommand>(extraBufferCapacity = 32)
     val commands: SharedFlow<BrowserCommand> = _commands.asSharedFlow()
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 10)
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 12)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
-
-    private var activeWebView: WebView? = null
-
-    fun attachWebView(webView: WebView?) {
-        activeWebView = webView
-    }
 
     fun refreshNetworkAndCompanionStatus() {
         _uiState.update { state ->
@@ -145,13 +152,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun goHome() {
-        _commands.tryEmit(BrowserCommand.StopLoading)
+        val tabId = tabManager.activeTabId.value
+        tabManager.updateTabMetadata(
+            tabId = tabId,
+            url = MetaSearchEngine.INTERNAL_HOME_URL,
+            title = "New Tab",
+            touchTime = true,
+        )
+        _commands.tryEmit(BrowserCommand.StopLoading(tabId))
         _uiState.update { state ->
             state.copy(
                 isHomeVisible = true,
                 addressText = "",
                 currentUrl = MetaSearchEngine.INTERNAL_HOME_URL,
-                pageTitle = "Cinder",
+                pageTitle = "New Tab",
                 isLoading = false,
                 isSearching = false,
                 isLoadingMoreResults = false,
@@ -161,10 +175,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun navigateToUrl(url: String) {
+    fun navigateToUrl(url: String, inNewTab: Boolean = false) {
+        if (inNewTab) {
+            tabManager.createNewTab(initialUrl = url, select = true)
+        }
+        val tabId = tabManager.activeTabId.value
+        tabManager.updateTabMetadata(tabId = tabId, url = url, touchTime = true)
         mediaSniffer.clear()
         _uiState.update { state ->
             state.copy(
+                showTabSwitcher = false,
+                showHistoryScreen = false,
                 isHomeVisible = false,
                 isSearching = false,
                 isLoadingMoreResults = false,
@@ -176,13 +197,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         _commands.tryEmit(
-            BrowserCommand.LoadUrl(url, PrivacyWebViewClient.privacyHeaders()),
+            BrowserCommand.LoadUrl(tabId, url, PrivacyWebViewClient.privacyHeaders()),
         )
     }
 
     private fun runMetaSearch(query: String) {
+        val tabId = tabManager.activeTabId.value
         val searchUrl = MetaSearchEngine.INTERNAL_SEARCH_PREFIX +
             URLEncoder.encode(query, StandardCharsets.UTF_8.name())
+        tabManager.updateTabMetadata(
+            tabId = tabId,
+            url = searchUrl,
+            title = query,
+            touchTime = true,
+        )
         mediaSniffer.clear()
         _uiState.update { state ->
             state.copy(
@@ -204,6 +232,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val html = metaSearchEngine.renderResultsHtml(response, routeBadge)
             _commands.tryEmit(
                 BrowserCommand.LoadHtml(
+                    tabId = tabId,
                     baseUrl = "https://cinder.local/search",
                     html = html,
                 ),
@@ -218,7 +247,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun loadMoreSearchResults() {
+    private fun loadMoreSearchResults(tabId: String) {
         if (_uiState.value.isLoadingMoreResults) return
         _uiState.update { it.copy(isLoadingMoreResults = true, isLoading = true, loadProgress = 0.4f) }
 
@@ -231,12 +260,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 delta.pageLoaded,
             )
 
-            // Append in-place without jumping scroll position
             val jsCards = JSONObject.quote(newCardsHtml)
             val jsChips = JSONObject.quote(newChipsHtml)
             val jsHasMore = if (delta.hasMore) "true" else "false"
             val script = "if (window.__cinderAppendResults) { window.__cinderAppendResults($jsCards, $jsChips, $jsHasMore); }"
-            _commands.tryEmit(BrowserCommand.EvaluateJs(script))
+            _commands.tryEmit(BrowserCommand.EvaluateJs(tabId, script))
 
             _uiState.update {
                 it.copy(
@@ -248,43 +276,190 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // --- Tab Management Actions ---
+
+    fun setShowTabSwitcher(show: Boolean) {
+        _uiState.update {
+            it.copy(
+                showTabSwitcher = show,
+                showHistoryScreen = if (show) false else it.showHistoryScreen,
+                showMediaSheet = if (show) false else it.showMediaSheet,
+                showNetworkDrawer = if (show) false else it.showNetworkDrawer,
+            )
+        }
+    }
+
+    fun createNewTab() {
+        val tab = tabManager.createNewTab(select = true)
+        syncUiToTab(tab)
+        _uiState.update { it.copy(showTabSwitcher = false) }
+    }
+
+    fun selectTab(tabId: String) {
+        val target = tabManager.switchToTab(tabId) ?: return
+        syncUiToTab(target)
+        _uiState.update { it.copy(showTabSwitcher = false) }
+    }
+
+    fun closeTab(tabId: String) {
+        val nextActive = tabManager.closeTab(tabId)
+        syncUiToTab(nextActive)
+    }
+
+    fun closeAllTabs() {
+        val fresh = tabManager.closeAllTabs()
+        syncUiToTab(fresh)
+        _uiState.update { it.copy(showTabSwitcher = false) }
+        _messages.tryEmit("All tabs closed")
+    }
+
+    private fun syncUiToTab(tab: BrowserTab) {
+        val activeView = tabManager.getActiveWebView(tab.id)
+        val isSearchUrl = tab.url.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)
+        val displayText = when {
+            tab.isHome -> ""
+            isSearchUrl -> tab.title
+            else -> tab.url
+        }
+        _uiState.update { state ->
+            state.copy(
+                isHomeVisible = tab.isHome,
+                currentUrl = tab.url,
+                addressText = displayText,
+                pageTitle = tab.title,
+                isSafeModeEnabled = tab.isSafeModeEnabled,
+                isSecureHttps = tab.isHome || isSearchUrl || tab.url.startsWith("https://", ignoreCase = true),
+                isLoading = false,
+                isSearching = false,
+                isLoadingMoreResults = false,
+                loadProgress = 0f,
+                canGoBack = activeView?.canGoBack() ?: false,
+                canGoForward = activeView?.canGoForward() ?: false,
+            )
+        }
+    }
+
+    // --- History & Selective Clear Browsing Data Actions ---
+
+    fun setShowHistoryScreen(show: Boolean) {
+        _uiState.update {
+            it.copy(
+                showHistoryScreen = show,
+                showTabSwitcher = if (show) false else it.showTabSwitcher,
+                showMediaSheet = if (show) false else it.showMediaSheet,
+                showNetworkDrawer = if (show) false else it.showNetworkDrawer,
+            )
+        }
+    }
+
+    fun onHistorySearchQueryChange(query: String) {
+        _uiState.update { it.copy(historySearchQuery = query) }
+    }
+
+    fun deleteHistoryEntry(entryId: String) {
+        historyManager.deleteEntry(entryId)
+    }
+
+    fun openHistoryEntry(entry: HistoryEntry) {
+        _uiState.update { it.copy(showHistoryScreen = false) }
+        navigateToUrl(entry.url)
+    }
+
+    fun clearBrowsingData(
+        range: HistoryTimeRange,
+        clearHistory: Boolean,
+        clearCookies: Boolean,
+        clearCache: Boolean,
+    ) {
+        val appContext = getApplication<Application>().applicationContext
+        val clearedParts = mutableListOf<String>()
+
+        if (clearHistory) {
+            val count = historyManager.clearHistory(range)
+            clearedParts.add("$count history")
+        }
+
+        if (clearCookies) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.removeSessionCookies(null)
+                cm.flush()
+            }
+            runCatching { WebStorage.getInstance().deleteAllData() }
+            val dataDir = appContext.applicationInfo.dataDir
+            listOf(
+                File(dataDir, "app_webview/Cookies"),
+                File(dataDir, "app_webview/Cookies-journal"),
+                File(dataDir, "app_webview/Default/Cookies"),
+                File(dataDir, "app_webview/Default/Cookies-journal"),
+                File(dataDir, "app_webview/Local Storage"),
+                File(dataDir, "app_webview/Session Storage"),
+            ).forEach { target -> runCatching { if (target.exists()) target.deleteRecursively() } }
+            clearedParts.add("cookies & site data")
+        }
+
+        if (clearCache) {
+            tabManager.clearAllCaches()
+            PrivacyWebViewClient.clearCachePreservingWebView(appContext)
+            clearedParts.add("cache")
+        }
+
+        if (clearedParts.isNotEmpty()) {
+            _messages.tryEmit("Cleared (${range.label}): ${clearedParts.joinToString(", ")}")
+        }
+    }
+
+    // --- WebView Callbacks (tab-scoped) ---
+
     fun onBlockedIncrement() {
         _uiState.update { it.copy(blockedCount = AdBlockEngine.blockedCount) }
     }
 
-    fun onPageStarted(url: String) {
+    fun onTabPageStarted(tabId: String, url: String) {
         if (url == "about:blank" || url.startsWith("https://cinder.local")) return
-        _uiState.update { state ->
-            state.copy(
-                isHomeVisible = false,
-                currentUrl = url,
-                addressText = url,
-                isSecureHttps = url.startsWith("https://", ignoreCase = true),
-                isLoading = true,
-            )
+        tabManager.updateTabMetadata(tabId = tabId, url = url, touchTime = true)
+        if (tabId == tabManager.activeTabId.value) {
+            _uiState.update { state ->
+                state.copy(
+                    isHomeVisible = false,
+                    currentUrl = url,
+                    addressText = url,
+                    isSecureHttps = url.startsWith("https://", ignoreCase = true),
+                    isLoading = true,
+                )
+            }
         }
     }
 
-    fun onPageFinished(url: String, title: String) {
+    fun onTabPageFinished(tabId: String, url: String, title: String) {
         if (url == "about:blank") return
-        val wv = activeWebView
-        _uiState.update { state ->
-            state.copy(
-                isLoading = false,
-                loadProgress = 1f,
-                pageTitle = title.ifBlank { state.pageTitle },
-                canGoBack = wv?.canGoBack() ?: false,
-                canGoForward = wv?.canGoForward() ?: false,
-            )
+        if (!url.startsWith("https://cinder.local")) {
+            tabManager.updateTabMetadata(tabId = tabId, url = url, title = title, touchTime = true)
+            historyManager.recordVisit(rawUrl = url, rawTitle = title)
+        }
+        if (tabId == tabManager.activeTabId.value) {
+            val wv = tabManager.getActiveWebView(tabId)
+            _uiState.update { state ->
+                state.copy(
+                    isLoading = false,
+                    loadProgress = 1f,
+                    pageTitle = title.ifBlank { state.pageTitle },
+                    canGoBack = wv?.canGoBack() ?: false,
+                    canGoForward = wv?.canGoForward() ?: false,
+                )
+            }
         }
     }
 
-    fun onProgressChanged(progress: Int) {
-        _uiState.update { state ->
-            state.copy(
-                loadProgress = (progress / 100f).coerceIn(0f, 1f),
-                isLoading = progress in 1..99,
-            )
+    fun onTabProgressChanged(tabId: String, progress: Int) {
+        if (tabId == tabManager.activeTabId.value) {
+            _uiState.update { state ->
+                state.copy(
+                    loadProgress = (progress / 100f).coerceIn(0f, 1f),
+                    isLoading = progress in 1..99,
+                )
+            }
         }
     }
 
@@ -292,14 +467,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _messages.tryEmit("Blocked insecure TLS certificate from $host")
     }
 
-    fun handleInternalNavigation(url: String): Boolean {
+    fun handleInternalNavigation(tabId: String, url: String): Boolean {
         return when {
             url.equals(MetaSearchEngine.INTERNAL_HOME_URL, ignoreCase = true) -> {
                 goHome()
                 true
             }
             url.equals(MetaSearchEngine.INTERNAL_SEARCH_MORE_URL, ignoreCase = true) -> {
-                loadMoreSearchResults()
+                loadMoreSearchResults(tabId)
                 true
             }
             url.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX) -> {
@@ -311,30 +486,33 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun goBack() {
-        val wv = activeWebView
+        val tabId = tabManager.activeTabId.value
+        val wv = tabManager.getActiveWebView(tabId)
         if (wv != null && wv.canGoBack() && !_uiState.value.isHomeVisible) {
-            _commands.tryEmit(BrowserCommand.GoBack)
+            _commands.tryEmit(BrowserCommand.GoBack(tabId))
         } else {
             goHome()
         }
     }
 
     fun goForward() {
+        val tabId = tabManager.activeTabId.value
         if (!_uiState.value.isHomeVisible) {
-            _commands.tryEmit(BrowserCommand.GoForward)
+            _commands.tryEmit(BrowserCommand.GoForward(tabId))
         }
     }
 
     fun reloadOrStop() {
         val state = _uiState.value
         if (state.isHomeVisible) return
+        val tabId = tabManager.activeTabId.value
         if (state.isLoading) {
-            _commands.tryEmit(BrowserCommand.StopLoading)
+            _commands.tryEmit(BrowserCommand.StopLoading(tabId))
             _uiState.update { it.copy(isLoading = false, isLoadingMoreResults = false, loadProgress = 0f) }
         } else if (state.currentUrl.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)) {
             submitInput(state.addressText)
         } else {
-            _commands.tryEmit(BrowserCommand.Reload)
+            _commands.tryEmit(BrowserCommand.Reload(tabId))
         }
     }
 
@@ -347,7 +525,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleSafeMode() {
+        val tabId = tabManager.activeTabId.value
         val next = !_uiState.value.isSafeModeEnabled
+        tabManager.updateTabMetadata(tabId = tabId, isSafeModeEnabled = next)
         _uiState.update { it.copy(isSafeModeEnabled = next) }
 
         val state = _uiState.value
@@ -355,15 +535,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             !state.currentUrl.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)
         ) {
             if (next) {
-                _commands.tryEmit(BrowserCommand.EvaluateJs(SafeModeScripts.CLEANER_JS))
+                _commands.tryEmit(BrowserCommand.EvaluateJs(tabId, SafeModeScripts.CLEANER_JS))
                 _messages.tryEmit("Safe View ON — banners, popups & overlays stripped")
             } else {
-                _commands.tryEmit(BrowserCommand.Reload)
+                _commands.tryEmit(BrowserCommand.Reload(tabId))
                 _messages.tryEmit("Safe View OFF — loading original page")
             }
         } else {
             _messages.tryEmit(
-                if (next) "Safe View armed for browsed pages" else "Safe View disabled",
+                if (next) "Safe View armed for this tab" else "Safe View disabled",
             )
         }
     }
@@ -428,15 +608,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun launchWireGuard() {
-        val launched = proxyManager.launchApp(ProxyManager.PACKAGE_WIREGUARD)
-        if (!launched) {
+        if (!proxyManager.launchApp(ProxyManager.PACKAGE_WIREGUARD)) {
             _messages.tryEmit("WireGuard is not installed on this device")
         }
     }
 
     fun launchOrbot() {
-        val launched = proxyManager.launchApp(ProxyManager.PACKAGE_ORBOT)
-        if (!launched) {
+        if (!proxyManager.launchApp(ProxyManager.PACKAGE_ORBOT)) {
             _messages.tryEmit("Orbot (Tor) is not installed on this device")
         }
     }
@@ -469,10 +647,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _messages.tryEmit(msg)
     }
 
+    fun onMemoryPressure() {
+        tabManager.sleepBackgroundTabs()
+    }
+
     /**
      * Burn / Wipe Session:
-     * Immediately flushes RAM cache, session cookies, WebStorage, IndexedDB,
-     * form data, AdBlock counters, search pagination cursors, and resets WebView.
+     * Immediately clears ALL tabs, history, cookies, RAM cache, WebStorage,
+     * IndexedDB, search cursors, and resets to one clean zero-trace tab.
      */
     fun burnSession() {
         viewModelScope.launch {
@@ -481,10 +663,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     isBurning = true,
                     showMediaSheet = false,
                     showNetworkDrawer = false,
+                    showTabSwitcher = false,
+                    showHistoryScreen = false,
+                    historySearchQuery = "",
                 )
             }
 
-            _commands.tryEmit(BrowserCommand.WipeWebView)
+            _commands.tryEmit(BrowserCommand.WipeWebViews)
+            tabManager.closeAllTabs()
+            historyManager.clearAll()
             mediaSniffer.clear()
             metaSearchEngine.clearSession()
             AdBlockEngine.resetCounter()
@@ -499,7 +686,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     isHomeVisible = true,
                     addressText = "",
                     currentUrl = MetaSearchEngine.INTERNAL_HOME_URL,
-                    pageTitle = "Cinder",
+                    pageTitle = "New Tab",
                     isLoading = false,
                     isSearching = false,
                     isLoadingMoreResults = false,
@@ -515,7 +702,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     burnCount = state.burnCount + 1,
                 )
             }
-            _messages.tryEmit("Zero-trace wipe complete — cookies, cache & storage burned")
+            _messages.tryEmit("Zero-trace wipe complete — all tabs, history, cookies & cache burned")
         }
     }
 }
