@@ -137,12 +137,26 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             "over", "after", "you", "your", "my",
         )
 
+        private val GENERIC_MODIFIER_WORDS = setOf(
+            "download", "downloads", "apk", "apks", "app", "apps",
+            "hack", "hacks", "mod", "mods", "free", "pdf",
+            "video", "videos", "song", "songs", "mp3", "online",
+            "latest", "new", "2024", "2025", "2026",
+        )
+
         private val WORD_TOKEN_REGEX = Regex("[\\p{L}\\p{N}]+")
 
         private val SEARXNG_INSTANCES = listOf(
             "https://searx.be",
             "https://priv.au",
             "https://search.sapti.me",
+        )
+
+        data class QueryProfile(
+            val normalizedPhrase: String,
+            val allMeaningfulWords: List<String>,
+            val mandatoryCoreTerms: List<String>,
+            val modifierTerms: List<String>,
         )
 
         fun buildSearchInternalUrl(query: String, category: SearchCategory): String {
@@ -158,17 +172,57 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             return "${INTERNAL_DOWNLOAD_PREFIX}$encodedUrl$titlePart"
         }
 
-        fun extractSignificantKeywords(rawQuery: String): List<String> {
+        fun analyzeQuery(rawQuery: String): QueryProfile {
             val cleaned = rawQuery
                 .replace(Regex("(?i)\\b(?:site|filetype|ext|intitle|inurl):\\S+"), " ")
                 .replace(Regex("\\b(?:OR|AND|NOT)\\b"), " ")
+                .replace(Regex("(?i)['’]s\\b"), "")
                 .lowercase(Locale.ROOT)
-            val allTokens = WORD_TOKEN_REGEX.findAll(cleaned)
+
+            val rawTokens = WORD_TOKEN_REGEX.findAll(cleaned)
                 .map { it.value }
-                .filter { it.length >= 2 }
                 .toList()
-            val meaningful = allTokens.filterNot { it in STOP_WORDS }.distinct()
-            return meaningful.ifEmpty { allTokens.distinct() }
+
+            val filteredTokens = rawTokens
+                .filter { it.length >= 2 || it.all { ch -> ch.isDigit() } }
+                .ifEmpty { rawTokens }
+
+            val meaningful = filteredTokens
+                .filterNot { it in STOP_WORDS }
+                .distinct()
+                .ifEmpty { filteredTokens.distinct() }
+
+            val nonGeneric = meaningful.filterNot { it in GENERIC_MODIFIER_WORDS }
+
+            val mandatoryCore = when {
+                // Preserve leading compound brand/subject pairs like "free fire" before "hack apk"
+                nonGeneric.size == 1 && meaningful.size >= 2 -> {
+                    val subjectIdx = meaningful.indexOf(nonGeneric[0])
+                    if (subjectIdx == 1 && meaningful[0] == "free") {
+                        listOf("free", nonGeneric[0])
+                    } else {
+                        nonGeneric
+                    }
+                }
+                nonGeneric.isNotEmpty() -> {
+                    if (nonGeneric.size <= 5) nonGeneric else nonGeneric.take(4)
+                }
+                else -> meaningful.take(2)
+            }
+
+            val mandatorySet = mandatoryCore.toSet()
+            val modifiers = meaningful.filterNot { it in mandatorySet }
+
+            return QueryProfile(
+                normalizedPhrase = meaningful.joinToString(" "),
+                allMeaningfulWords = meaningful,
+                mandatoryCoreTerms = mandatoryCore,
+                modifierTerms = modifiers,
+            )
+        }
+
+        fun extractSignificantKeywords(rawQuery: String): List<String> {
+            return analyzeQuery(rawQuery).allMeaningfulWords
         }
 
         fun resolveInput(rawInput: String): NavigationTarget {
@@ -552,7 +606,7 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
         )
     }
 
-    private fun buildEffectiveQuery(rawQuery: String, category: SearchCategory): String {
+    internal fun buildEffectiveQuery(rawQuery: String, category: SearchCategory): String {
         val clean = rawQuery.trim()
         val hasOperators = clean.contains('"') ||
             clean.contains("site:", ignoreCase = true) ||
@@ -562,9 +616,32 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             clean.contains(" +") ||
             clean.contains(" -")
 
-        val keywords = extractSignificantKeywords(clean)
-        val strictQuery = if (!hasOperators && keywords.size in 2..5 && category != SearchCategory.IMAGES) {
-            keywords.joinToString(" ") { "+$it" }
+        val profile = analyzeQuery(clean)
+        val strictQuery = if (!hasOperators &&
+            profile.mandatoryCoreTerms.isNotEmpty() &&
+            profile.allMeaningfulWords.size >= 2 &&
+            category != SearchCategory.IMAGES
+        ) {
+            val lowerClean = clean.lowercase(Locale.ROOT)
+            val core = profile.mandatoryCoreTerms
+            val queryParts = mutableListOf<String>()
+
+            if (core.size >= 2) {
+                val leadingPair = "${core[0]} ${core[1]}"
+                if (lowerClean.contains(leadingPair)) {
+                    queryParts.add("\"$leadingPair\"")
+                    core.drop(2).take(2).forEach { queryParts.add("\"$it\"") }
+                    core.drop(4).forEach { queryParts.add(it) }
+                } else {
+                    core.take(3).forEach { queryParts.add("\"$it\"") }
+                    core.drop(3).forEach { queryParts.add(it) }
+                }
+            } else {
+                queryParts.add("\"${core[0]}\"")
+            }
+
+            queryParts.addAll(profile.modifierTerms)
+            queryParts.joinToString(" ")
         } else {
             clean
         }
@@ -585,68 +662,114 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
         }
     }
 
-    private fun scoreAndFilterByRelevance(
+    internal fun scoreAndFilterByRelevance(
         items: List<MetaSearchResult>,
         rawQuery: String,
         category: SearchCategory,
     ): List<MetaSearchResult> {
-        val keywords = extractSignificantKeywords(rawQuery)
-        if (keywords.isEmpty()) return items
+        val profile = analyzeQuery(rawQuery)
+        val allWords = profile.allMeaningfulWords
+        if (allWords.isEmpty()) return items
 
+        val mandatoryCore = profile.mandatoryCoreTerms
         val cleanQueryLower = rawQuery.trim().lowercase(Locale.ROOT)
-        val minRequiredMatches = when {
-            category == SearchCategory.IMAGES && keywords.size >= 3 -> 2
-            category == SearchCategory.IMAGES -> 1
-            keywords.size >= 3 -> maxOf(2, (keywords.size + 1) / 2)
-            else -> 1
+        val phraseSpace = profile.normalizedPhrase
+        val phraseHyphen = phraseSpace.replace(" ", "-")
+        val phraseUnderscore = phraseSpace.replace(" ", "_")
+        val phraseCompact = phraseSpace.replace(" ", "")
+
+        val coreCompact = if (mandatoryCore.size >= 2) {
+            "${mandatoryCore[0]}${mandatoryCore[1]}"
+        } else {
+            ""
         }
 
-        val scored = items.mapIndexedNotNull { originalIndex, item ->
+        // Rule B: >= 75% of all meaningful query words when 2+ meaningful words exist
+        val minRequiredCoverage = if (allWords.size >= 2) {
+            kotlin.math.ceil(allWords.size * 0.75).toInt()
+        } else {
+            1
+        }
+
+        val candidates = items.mapIndexedNotNull { originalIndex, item ->
             val titleLower = item.title.lowercase(Locale.ROOT)
             val urlLower = item.url.lowercase(Locale.ROOT)
             val snippetLower = item.snippet.lowercase(Locale.ROOT)
+            val combinedLower = "$titleLower $urlLower $snippetLower"
 
             val titleTokens = WORD_TOKEN_REGEX.findAll(titleLower).map { it.value }.toSet()
             val urlTokens = WORD_TOKEN_REGEX.findAll(urlLower).map { it.value }.toSet()
             val snippetTokens = WORD_TOKEN_REGEX.findAll(snippetLower).map { it.value }.toSet()
+            val titleUrlTokens = titleTokens + urlTokens
+            val allTokens = titleUrlTokens + snippetTokens
 
-            var matchedKeywords = 0
+            val compactTitle = titleLower.replace(Regex("[^\\p{L}\\p{N}]"), "")
+            val compactUrl = urlLower.replace(Regex("[^\\p{L}\\p{N}]"), "")
+            val compactCombined = "$compactTitle $compactUrl"
+
+            // Rule A (100% Core Subject Match): ALL mandatory core subject terms MUST appear
+            val hasConcatenatedCore = coreCompact.length >= 6 && compactCombined.contains(coreCompact)
+            for (coreTerm in mandatoryCore) {
+                val matchedCore = matchesTerm(coreTerm, allTokens, combinedLower) ||
+                    (hasConcatenatedCore && (coreTerm == mandatoryCore[0] || coreTerm == mandatoryCore.getOrNull(1)))
+                if (!matchedCore) {
+                    return@mapIndexedNotNull null
+                }
+            }
+
+            // Score and measure coverage across title, url, and snippet
+            var matchedInTitleOrUrl = 0
+            var matchedTotal = 0
             var score = 0
 
-            for (kw in keywords) {
-                val exactTitle = kw in titleTokens
-                val exactSnippet = kw in snippetTokens
-                val exactUrl = kw in urlTokens
-                val subTitle = !exactTitle && kw.length >= 4 && titleLower.contains(kw)
-                val subSnippet = !exactSnippet && kw.length >= 4 && snippetLower.contains(kw)
-                val subUrl = !exactUrl && kw.length >= 4 && urlLower.contains(kw)
+            for (kw in allWords) {
+                val inTitle = matchesTerm(kw, titleTokens, titleLower)
+                val inUrl = matchesTerm(kw, urlTokens, urlLower) ||
+                    (hasConcatenatedCore && kw in mandatoryCore.take(2) && compactUrl.contains(coreCompact))
+                val inSnippet = matchesTerm(kw, snippetTokens, snippetLower)
 
-                if (exactTitle || exactSnippet || exactUrl || subTitle || subSnippet || subUrl) {
-                    matchedKeywords++
+                if (inTitle || inUrl) {
+                    matchedInTitleOrUrl++
+                }
+                if (inTitle || inUrl || inSnippet) {
+                    matchedTotal++
                 }
 
-                if (exactTitle) score += 45 else if (subTitle) score += 24
-                if (exactSnippet) score += 22 else if (subSnippet) score += 12
-                if (exactUrl) score += 18 else if (subUrl) score += 10
+                if (inTitle) score += 50
+                if (inUrl) score += 26
+                if (inSnippet) score += 20
             }
 
-            if (matchedKeywords < minRequiredMatches) {
-                return@mapIndexedNotNull null
-            }
+            // Exact phrase detection in title or url for Tier 1
+            val exactPhraseInTitle = allWords.size >= 2 && (
+                titleLower.contains(cleanQueryLower) ||
+                    titleLower.contains(phraseSpace) ||
+                    (phraseCompact.length >= 6 && compactTitle.contains(phraseCompact))
+                )
+            val exactPhraseInUrl = allWords.size >= 2 && (
+                urlLower.contains(phraseHyphen) ||
+                    urlLower.contains(phraseUnderscore) ||
+                    (phraseCompact.length >= 6 && compactUrl.contains(phraseCompact))
+                )
+            val exactPhraseInSnippet = allWords.size >= 2 && (
+                snippetLower.contains(cleanQueryLower) || snippetLower.contains(phraseSpace)
+                )
 
-            if (matchedKeywords == keywords.size) {
-                score += 250
-            }
-            score += (matchedKeywords * 120) / keywords.size
+            if (exactPhraseInTitle) score += 220
+            if (exactPhraseInUrl) score += 130
+            if (exactPhraseInSnippet) score += 80
 
-            if (keywords.size >= 2 && cleanQueryLower.length >= 4) {
-                if (titleLower.contains(cleanQueryLower)) score += 140
-                if (snippetLower.contains(cleanQueryLower)) score += 70
-                if (urlLower.contains(cleanQueryLower.replace(" ", "-")) ||
-                    urlLower.contains(cleanQueryLower.replace(" ", "_"))
+            // Core phrase adjacency bonus (e.g. "free fire" adjacent in title/url/snippet)
+            if (mandatoryCore.size >= 2) {
+                val corePair = "${mandatoryCore[0]} ${mandatoryCore[1]}"
+                if (titleLower.contains(corePair)) score += 90
+                if (urlLower.contains("${mandatoryCore[0]}-${mandatoryCore[1]}") ||
+                    urlLower.contains("${mandatoryCore[0]}_${mandatoryCore[1]}") ||
+                    hasConcatenatedCore
                 ) {
-                    score += 55
+                    score += 65
                 }
+                if (snippetLower.contains(corePair)) score += 45
             }
 
             // Reward multi-engine consensus
@@ -658,16 +781,60 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
                 score += 45
             }
 
-            ScoredResult(item = item, score = score, originalIndex = originalIndex)
+            val passesRuleB = matchedTotal >= minRequiredCoverage
+            val tier = when {
+                (allWords.size >= 2 && (exactPhraseInTitle || exactPhraseInUrl)) ||
+                    (allWords.size == 1 && matchedInTitleOrUrl == 1) -> 1
+                matchedInTitleOrUrl == allWords.size -> 2
+                matchedTotal == allWords.size -> 3
+                passesRuleB -> 4
+                else -> 5
+            }
+
+            ScoredResult(
+                item = item,
+                tier = tier,
+                score = score + (matchedTotal * 100) / allWords.size,
+                originalIndex = originalIndex,
+            )
         }
 
-        return scored
-            .sortedWith(compareByDescending<ScoredResult> { it.score }.thenBy { it.originalIndex })
-            .map { it.item }
+        val sorted = candidates.sortedWith(
+            compareBy<ScoredResult> { it.tier }
+                .thenByDescending { it.score }
+                .thenBy { it.originalIndex },
+        )
+
+        val strictResults = sorted.filter { it.tier <= 4 }
+        val tier1To3Count = strictResults.count { it.tier <= 3 }
+
+        // Only fall back to Tier 5 (still 100% Rule-A core-subject compliant) if strict Tiers yielded < 5 hits
+        val finalResults = if (tier1To3Count < 5 && strictResults.size < 5) {
+            sorted
+        } else {
+            strictResults
+        }
+
+        return finalResults.map { it.item }
+    }
+
+    private fun matchesTerm(
+        term: String,
+        tokens: Set<String>,
+        textLower: String,
+    ): Boolean {
+        if (term in tokens) return true
+        // Use normalized substring match only for non-numeric words >= 4 chars so short tokens
+        // like "3", "apk", "mod", or "app" never falsely match "2023", "modern", or "apple".
+        if (term.length >= 4 && !term.all { it.isDigit() }) {
+            return textLower.contains(term)
+        }
+        return false
     }
 
     private data class ScoredResult(
         val item: MetaSearchResult,
+        val tier: Int,
         val score: Int,
         val originalIndex: Int,
     )
