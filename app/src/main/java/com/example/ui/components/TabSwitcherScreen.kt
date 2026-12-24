@@ -113,7 +113,7 @@ fun TabSwitcherScreen(
                                 modifier = Modifier.testTag("tab_switcher_header_title"),
                             )
                             Text(
-                                text = "$activeWebViewCount active in RAM • LRU pool",
+                                text = "D Browser • $activeWebViewCount active in RAM",
                                 style = MaterialTheme.typography.labelSmall.copy(color = CyberMint),
                                 maxLines = 1,
                             )

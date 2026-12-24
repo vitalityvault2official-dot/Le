@@ -438,14 +438,24 @@ fun BrowserTopBar(
             }
 
             if (isLoading) {
-                LinearProgressIndicator(
-                    progress = { loadProgress.coerceIn(0.05f, 1f) },
-                    color = CyberMint,
-                    trackColor = MaterialTheme.colorScheme.outlineVariant,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                )
+                if (loadProgress in 0.01f..0.22f) {
+                    LinearProgressIndicator(
+                        color = CyberMint,
+                        trackColor = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.5.dp),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { loadProgress.coerceIn(0.05f, 1f) },
+                        color = CyberMint,
+                        trackColor = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.5.dp),
+                    )
+                }
             } else {
                 Box(
                     modifier = Modifier

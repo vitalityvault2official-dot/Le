@@ -1,5 +1,6 @@
 <resources>
-    <string name="app_name">Cinder</string>
+    <string name="app_name">D Browser</string>
+    <string name="app_name_bn">D ব্রাউজার</string>
     <string name="search_hint">Search privately or enter URL</string>
     <string name="burn_session">Burn Session</string>
     <string name="burn_session_desc">Immediately wipe all tabs, history, RAM cache, cookies, and storage</string>
@@ -63,4 +64,6 @@
     <string name="javascript_toggle">JavaScript</string>
     <string name="dnt_header_label">Do Not Track (DNT: 1) &amp; GPC</string>
     <string name="storage_permission_required">Storage permission is needed on Android 8–9 to save downloads.</string>
+    <string name="about_browser_title">About D Browser</string>
+    <string name="about_browser_body">D Browser (D ব্রাউজার) is a zero-trace ephemeral privacy browser with built-in meta-search, ad &amp; tracker blocking, DNS over HTTPS, SOCKS5/HTTP proxy &amp; VPN routing, and an open media sniffer.</string>
 </resources>

@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Cinder"
+rootProject.name = "D Browser"
 
 include(":app")

@@ -31,7 +31,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -43,7 +42,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LocalFireDepartment
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -51,7 +49,6 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -72,6 +69,7 @@ import com.example.ui.components.BrowserTopBar
 import com.example.ui.components.HistoryScreen
 import com.example.ui.components.MediaSnifferSheet
 import com.example.ui.components.NetworkPrivacyDrawer
+import com.example.ui.components.SearchShimmerOverlay
 import com.example.ui.components.TabSwitcherScreen
 import com.example.ui.components.ZeroTraceHomeScreen
 import com.example.ui.theme.CinderTheme
@@ -186,7 +184,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     userAgent = viewModel.proxyManager.currentUserAgent.value,
                     javaScriptEnabled = viewModel.uiState.value.isJavaScriptEnabled,
                 )
-                webViewClient = PrivacyWebViewClient(
+                val privacyClient = PrivacyWebViewClient(
                     context = context,
                     isAdBlockEnabled = { viewModel.uiState.value.isAdBlockEnabled },
                     isSafeModeEnabled = { viewModel.tabManager.getTab(tab.id)?.isSafeModeEnabled ?: false },
@@ -200,7 +198,13 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     onExternalAppLaunched = { msg -> viewModel.notifyMessage(msg) },
                     onSslWarning = { host -> viewModel.onSslWarning(host) },
                 )
+                webViewClient = privacyClient
                 webChromeClient = object : WebChromeClient() {
+                    override fun onReceivedTitle(view: WebView?, title: String?) {
+                        super.onReceivedTitle(view, title)
+                        privacyClient.updatePageTitle(title)
+                    }
+
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
                         viewModel.onTabProgressChanged(tab.id, newProgress)
                     }
@@ -310,7 +314,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
 
     val copyUrlToClipboard: (String) -> Unit = { url ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboard?.setPrimaryClip(ClipData.newPlainText("Cinder URL", url))
+        clipboard?.setPrimaryClip(ClipData.newPlainText("D Browser URL", url))
         viewModel.notifyMessage(context.getString(R.string.url_copied))
     }
 
@@ -479,48 +483,19 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                         onOpenNetworkDrawer = { viewModel.setShowNetworkDrawer(true) },
                         onToggleAdBlock = viewModel::toggleAdBlock,
                         onRotateUserAgent = viewModel::rotateUserAgent,
+                        onNotifyMessage = viewModel::notifyMessage,
                     )
                 }
 
                 AnimatedVisibility(
                     visible = uiState.isSearching,
-                    enter = fadeIn(tween(150)),
-                    exit = fadeOut(tween(150)),
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(140)),
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(VoidBlack.copy(alpha = 0.94f)),
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            modifier = Modifier.padding(24.dp),
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
-                            ) {
-                                CircularProgressIndicator(
-                                    color = CyberMint,
-                                    strokeWidth = 3.dp,
-                                    modifier = Modifier.size(34.dp),
-                                )
-                                Spacer(modifier = Modifier.height(14.dp))
-                                Text(
-                                    text = "Querying DDG + Mojeek (${uiState.selectedCategory.label})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "Zero cookies • ${uiState.routeBadge}",
-                                    style = MaterialTheme.typography.labelSmall.copy(color = CyberMint),
-                                )
-                            }
-                        }
-                    }
+                    SearchShimmerOverlay(
+                        categoryLabel = uiState.selectedCategory.label,
+                        routeBadge = uiState.routeBadge,
+                    )
                 }
             }
         }

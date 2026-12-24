@@ -242,7 +242,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 loadProgress = 0.18f,
                 addressText = query,
                 currentUrl = searchUrl,
-                pageTitle = "$query — Cinder",
+                pageTitle = "$query — D Browser",
                 isSecureHttps = true,
                 selectedCategory = category,
             )
@@ -510,14 +510,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 true
             }
             url.startsWith(MetaSearchEngine.INTERNAL_DOWNLOAD_PREFIX) -> {
-                val encodedUrl = url.removePrefix(MetaSearchEngine.INTERNAL_DOWNLOAD_PREFIX)
+                val rawQueryPart = url.removePrefix(MetaSearchEngine.INTERNAL_DOWNLOAD_PREFIX)
+                val rawUrlPart = rawQueryPart.substringBefore("&title=")
+                val rawTitlePart = if (rawQueryPart.contains("&title=")) {
+                    rawQueryPart.substringAfter("&title=").substringBefore("&")
+                } else {
+                    null
+                }
                 val targetUrl = runCatching {
-                    URLDecoder.decode(encodedUrl, StandardCharsets.UTF_8.name())
+                    URLDecoder.decode(rawUrlPart, StandardCharsets.UTF_8.name())
                 }.getOrDefault("")
+                val targetTitle = rawTitlePart?.let {
+                    runCatching { URLDecoder.decode(it, StandardCharsets.UTF_8.name()) }.getOrNull()
+                }
                 if (targetUrl.startsWith("http://", ignoreCase = true) ||
                     targetUrl.startsWith("https://", ignoreCase = true)
                 ) {
-                    val item = buildDirectDownloadItem(targetUrl)
+                    val item = buildDirectDownloadItem(targetUrl, targetTitle)
                     _downloadRequests.tryEmit(item)
                 } else {
                     _messages.tryEmit("Invalid download link")
@@ -528,7 +537,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun buildDirectDownloadItem(targetUrl: String): DetectedMediaItem {
+    private fun buildDirectDownloadItem(targetUrl: String, titleHint: String? = null): DetectedMediaItem {
         val pathOnly = targetUrl.substringBefore('?').substringBefore('#')
         val rawSeg = pathOnly.substringAfterLast('/', "")
         val detectedExt = rawSeg.substringAfterLast('.', "")
@@ -543,8 +552,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             SearchCategory.ALL -> "bin"
         }
         val ext = detectedExt ?: fallbackExt
-        val baseName = rawSeg.takeIf { it.isNotBlank() && it.contains('.') }
-            ?: "cinder_${System.currentTimeMillis()}.$ext"
+        val isAudio = ext in MediaSniffer.AUDIO_EXTENSIONS || _uiState.value.selectedCategory == SearchCategory.MUSIC
+        val cleanTitle = MediaSniffer.cleanPageTitle(titleHint)
+            ?: rawSeg.substringBeforeLast('.').takeIf { it.isNotBlank() && !MediaSniffer.isGarbageOrNumericName(it) }
+            ?: "D Browser Download"
+        val safeFileName = MediaSniffer.buildSanitizedFileNameWithExtension(cleanTitle, ext)
         val category = when {
             ext == "m3u8" -> MediaCategory.HLS_PLAYLIST
             ext in MediaSniffer.MEDIA_EXTENSIONS || _uiState.value.selectedCategory == SearchCategory.VIDEOS || _uiState.value.selectedCategory == SearchCategory.MUSIC ->
@@ -554,10 +566,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         return DetectedMediaItem(
             id = targetUrl,
             url = targetUrl,
-            fileName = baseName.take(90),
+            displayTitle = cleanTitle,
+            fileName = safeFileName,
             extension = ext.uppercase(Locale.ROOT),
             category = category,
+            isAudio = isAudio,
             sizeProbed = true,
+            nameSource = if (titleHint != null) NameSource.DOM_ATTR else NameSource.URL_SLUG,
         )
     }
 

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,6 +53,8 @@ import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.SlateContainer
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.VioletTor
+import com.example.ui.theme.VioletTorDim
 import com.example.ui.theme.VoidBlack
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -190,17 +193,22 @@ private fun MediaItemCard(
     onDownload: () -> Unit,
     onCopyUrl: () -> Unit,
 ) {
-    val icon = when (item.category) {
-        MediaCategory.DOCUMENT -> Icons.Outlined.Description
-        MediaCategory.HLS_PLAYLIST -> Icons.Outlined.Movie
-        MediaCategory.MEDIA_STREAM -> if (item.extension == "MP3") {
-            Icons.Outlined.AudioFile
-        } else {
-            Icons.Outlined.Movie
-        }
+    val icon = when {
+        item.isAudio -> Icons.Outlined.AudioFile
+        item.category == MediaCategory.DOCUMENT && item.extension == "PDF" -> Icons.Outlined.PictureAsPdf
+        item.category == MediaCategory.DOCUMENT -> Icons.Outlined.Description
+        else -> Icons.Outlined.Movie
     }
-    val badgeBg = if (item.category == MediaCategory.DOCUMENT) CyberMintDim else IceCyanDim
-    val badgeTint = if (item.category == MediaCategory.DOCUMENT) CyberMint else IceCyan
+    val badgeBg = when {
+        item.isAudio -> VioletTorDim
+        item.category == MediaCategory.DOCUMENT -> CyberMintDim
+        else -> IceCyanDim
+    }
+    val badgeTint = when {
+        item.isAudio -> VioletTor
+        item.category == MediaCategory.DOCUMENT -> CyberMint
+        else -> IceCyan
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -213,14 +221,14 @@ private fun MediaItemCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(42.dp)
                         .background(badgeBg, RoundedCornerShape(10.dp)),
                 ) {
                     Icon(
                         imageVector = icon,
-                        contentDescription = null,
+                        contentDescription = item.smartTypeBadge,
                         tint = badgeTint,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(21.dp),
                     )
                 }
 
@@ -228,12 +236,12 @@ private fun MediaItemCard(
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = item.fileName,
+                        text = item.displayTitle,
                         style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(modifier = Modifier.height(3.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -243,9 +251,19 @@ private fun MediaItemCard(
                             color = badgeBg,
                         ) {
                             Text(
-                                text = item.extension,
+                                text = item.smartTypeBadge,
                                 style = MaterialTheme.typography.labelSmall.copy(color = badgeTint),
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = ObsidianSurface,
+                        ) {
+                            Text(
+                                text = item.extension,
+                                style = MaterialTheme.typography.labelSmall.copy(color = TextSecondary),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
                             )
                         }
                         if (!item.resolution.isNullOrBlank()) {
@@ -256,7 +274,7 @@ private fun MediaItemCard(
                                 Text(
                                     text = item.resolution,
                                     style = MaterialTheme.typography.labelSmall.copy(color = CyberMint),
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
                                 )
                             }
                         }
@@ -302,7 +320,7 @@ private fun MediaItemCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = item.hlsStatus ?: item.url.removePrefix("https://").removePrefix("http://"),
+                        text = item.hlsStatus ?: item.fileName,
                         style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -312,7 +330,7 @@ private fun MediaItemCard(
                     Button(
                         onClick = onDownload,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (item.category == MediaCategory.DOCUMENT) CyberMint else IceCyan,
+                            containerColor = badgeTint,
                             contentColor = VoidBlack,
                         ),
                         shape = RoundedCornerShape(10.dp),

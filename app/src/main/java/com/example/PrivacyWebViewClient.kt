@@ -51,6 +51,16 @@ class PrivacyWebViewClient(
     @Volatile
     private var lastFallbackUrl: String? = null
 
+    // Updated on Main thread (onPageStarted / onReceivedTitle / onPageFinished) and read safely on IO thread
+    @Volatile
+    private var currentPageTitle: String = ""
+
+    fun updatePageTitle(title: String?) {
+        if (!title.isNullOrBlank()) {
+            currentPageTitle = title.trim()
+        }
+    }
+
     override fun shouldInterceptRequest(
         view: WebView?,
         request: WebResourceRequest?,
@@ -65,17 +75,17 @@ class PrivacyWebViewClient(
                 "text/plain",
                 "UTF-8",
                 204,
-                "Blocked by Cinder",
+                "Blocked by D Browser",
                 mapOf("X-Cinder-Blocked" to "1"),
                 ByteArrayInputStream(emptyBlockedBytes),
             )
         }
 
-        // Pass allowed requests to MediaSniffer asynchronously (non-blocking)
+        // Pass allowed requests to MediaSniffer asynchronously (non-blocking) with active pageTitle
         if (url.startsWith("http://", ignoreCase = true) ||
             url.startsWith("https://", ignoreCase = true)
         ) {
-            mediaSniffer.inspectUrl(url)
+            mediaSniffer.inspectUrl(rawUrl = url, pageTitle = currentPageTitle)
         }
 
         return super.shouldInterceptRequest(view, request)
@@ -231,6 +241,7 @@ class PrivacyWebViewClient(
 
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
+        currentPageTitle = ""
         if (!url.isNullOrBlank()) {
             onPageStartedCallback(url)
         }
@@ -240,6 +251,9 @@ class PrivacyWebViewClient(
         super.onPageFinished(view, url)
         val safeUrl = url.orEmpty()
         val safeTitle = view?.title.orEmpty()
+        if (safeTitle.isNotBlank()) {
+            currentPageTitle = safeTitle
+        }
         onPageFinishedCallback(safeUrl, safeTitle)
 
         if (view != null &&
@@ -247,15 +261,29 @@ class PrivacyWebViewClient(
                 safeUrl.startsWith("https://", ignoreCase = true)) &&
             !safeUrl.startsWith("https://cinder.local")
         ) {
-            // 1. Passive DOM scan for open media & document links
+            // 1. Passive DOM scan for open media & document links with human-readable HTML attributes
             view.evaluateJavascript(MediaSniffer.DOM_SCAN_SCRIPT) { jsonResult ->
                 if (jsonResult.isNullOrBlank() || jsonResult == "null") return@evaluateJavascript
                 try {
                     val array = JSONArray(jsonResult)
                     for (i in 0 until array.length()) {
-                        val candidate = array.optString(i)
-                        if (candidate.isNotBlank()) {
-                            mediaSniffer.inspectUrl(candidate)
+                        val entry = array.optJSONObject(i)
+                        if (entry != null) {
+                            val candidate = entry.optString("url")
+                            val domLabel = entry.optString("label")
+                            val domPageTitle = entry.optString("pageTitle").ifBlank { safeTitle }
+                            if (candidate.isNotBlank()) {
+                                mediaSniffer.inspectUrl(
+                                    rawUrl = candidate,
+                                    domLabel = domLabel,
+                                    pageTitle = domPageTitle,
+                                )
+                            }
+                        } else {
+                            val candidate = array.optString(i)
+                            if (candidate.isNotBlank()) {
+                                mediaSniffer.inspectUrl(rawUrl = candidate, pageTitle = safeTitle)
+                            }
                         }
                     }
                 } catch (_: Exception) {

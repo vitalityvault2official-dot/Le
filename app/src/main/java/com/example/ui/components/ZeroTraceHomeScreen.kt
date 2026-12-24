@@ -1,5 +1,10 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -8,8 +13,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,17 +33,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.PlayCircle
-import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -60,14 +65,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.BrowserUiState
 import com.example.R
 import com.example.SearchCategory
@@ -79,20 +87,31 @@ import com.example.ui.theme.IceCyan
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.SlateContainer
 import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.VioletTor
 import com.example.ui.theme.VoidBlack
 
-private data class QuickBookmark(val label: String, val url: String)
+private val ChromeBlue = Color(0xFF8AB4F8)
 
-private val QUICK_TARGETS = listOf(
-    QuickBookmark("DDG Lite", "https://lite.duckduckgo.com/lite/"),
-    QuickBookmark("Mojeek", "https://www.mojeek.com/"),
-    QuickBookmark("Wikipedia", "https://en.m.wikipedia.org/"),
-    QuickBookmark("Archive.org", "https://archive.org/"),
-    QuickBookmark("EFF Privacy", "https://www.eff.org/"),
+private data class QuickShortcut(
+    val label: String,
+    val badge: String,
+    val url: String,
+    val accent: Color,
 )
 
-@OptIn(ExperimentalLayoutApi::class)
+private val CHROME_SHORTCUTS = listOf(
+    QuickShortcut("DDG Lite", "D", "https://lite.duckduckgo.com/lite/", EmberCoral),
+    QuickShortcut("Brave", "B", "https://search.brave.com/", AmberSignal),
+    QuickShortcut("Mojeek", "M", "https://www.mojeek.com/", IceCyan),
+    QuickShortcut("Startpage", "S", "https://www.startpage.com/", CyberMint),
+    QuickShortcut("Qwant", "Q", "https://lite.qwant.com/", VioletTor),
+    QuickShortcut("Wikipedia", "W", "https://en.m.wikipedia.org/", ChromeBlue),
+    QuickShortcut("Archive", "A", "https://archive.org/", TextPrimary),
+    QuickShortcut("EFF", "E", "https://www.eff.org/", CyberMint),
+)
+
 @Composable
 fun ZeroTraceHomeScreen(
     uiState: BrowserUiState,
@@ -101,9 +120,36 @@ fun ZeroTraceHomeScreen(
     onOpenNetworkDrawer: () -> Unit,
     onToggleAdBlock: () -> Unit,
     onRotateUserAgent: () -> Unit,
+    onNotifyMessage: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     var homeQuery by remember { mutableStateOf("") }
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull()?.trim()
+            if (!spoken.isNullOrBlank()) {
+                homeQuery = spoken
+                onSubmitQuery(spoken)
+            }
+        }
+    }
+
+    val launchVoiceSearch: () -> Unit = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search privately")
+        }
+        if (intent.resolveActivity(context.packageManager) != null) {
+            voiceLauncher.launch(intent)
+        } else {
+            onNotifyMessage("Voice search service is not available on this device")
+        }
+    }
 
     Box(
         contentAlignment = Alignment.TopCenter,
@@ -111,30 +157,17 @@ fun ZeroTraceHomeScreen(
             .fillMaxSize()
             .background(VoidBlack)
             .drawBehind {
-                // Atmospheric emerald & ember radial glow behind hero emblem
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            CyberMint.copy(alpha = 0.14f),
+                            ChromeBlue.copy(alpha = 0.10f),
                             Color.Transparent,
                         ),
-                        center = Offset(size.width * 0.5f, size.height * 0.16f),
+                        center = Offset(size.width * 0.5f, size.height * 0.15f),
                         radius = size.minDimension * 0.72f,
                     ),
-                    center = Offset(size.width * 0.5f, size.height * 0.16f),
+                    center = Offset(size.width * 0.5f, size.height * 0.15f),
                     radius = size.minDimension * 0.72f,
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            EmberCoral.copy(alpha = 0.08f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(size.width * 0.85f, size.height * 0.42f),
-                        radius = size.minDimension * 0.48f,
-                    ),
-                    center = Offset(size.width * 0.85f, size.height * 0.42f),
-                    radius = size.minDimension * 0.48f,
                 )
             },
     ) {
@@ -144,76 +177,62 @@ fun ZeroTraceHomeScreen(
                 .fillMaxWidth()
                 .widthIn(max = 600.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 28.dp),
+                .padding(horizontal = 18.dp, vertical = 22.dp),
         ) {
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Brand Shield-Flame Emblem
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = ObsidianSurface,
-                border = BorderStroke(1.dp, CyberMint.copy(alpha = 0.28f)),
-                tonalElevation = 4.dp,
-                modifier = Modifier.size(84.dp),
+            // Centered D Browser Emblem & Chrome-Style Wordmark
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
             ) {
-                Image(
-                    painter = painterResource(id = R.drawable.ic_cinder_foreground_1798007384007),
-                    contentDescription = "Cinder logo",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Zero-Trace Status Pill
-            Surface(
-                shape = CircleShape,
-                color = CyberMintDim,
-                border = BorderStroke(1.dp, CyberMint.copy(alpha = 0.35f)),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = ObsidianSurface,
+                    border = BorderStroke(1.dp, CyberMint.copy(alpha = 0.28f)),
+                    modifier = Modifier.size(46.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .background(CyberMint, CircleShape),
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_cinder_foreground_1798007384007),
+                        contentDescription = "D Browser logo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
                     Text(
-                        text = stringResource(R.string.privacy_badge),
-                        style = MaterialTheme.typography.labelSmall.copy(color = CyberMint),
+                        text = stringResource(R.string.app_name),
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                        ),
                     )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = stringResource(R.string.app_name_bn),
+                            style = MaterialTheme.typography.labelSmall.copy(color = CyberMint),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "• ${stringResource(R.string.privacy_badge)}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = TextMuted,
+                                fontSize = 10.sp,
+                            ),
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(22.dp))
 
-            Text(
-                text = "Cinder",
-                style = MaterialTheme.typography.displaySmall.copy(
-                    color = MaterialTheme.colorScheme.onBackground,
-                ),
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = stringResource(R.string.meta_search_tagline),
-                style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Centered Meta-Search Command Bar
+            // Prominent Rounded Chrome-Style Pill Search Bar
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = CircleShape,
                 color = SlateContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                tonalElevation = 2.dp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp),
@@ -222,15 +241,15 @@ fun ZeroTraceHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = 16.dp, end = 6.dp),
+                        .padding(start = 16.dp, end = 4.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = null,
-                        tint = CyberMint,
+                        tint = ChromeBlue,
                         modifier = Modifier.size(20.dp),
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
                     Box(
                         contentAlignment = Alignment.CenterStart,
                         modifier = Modifier.weight(1f),
@@ -248,9 +267,9 @@ fun ZeroTraceHomeScreen(
                             onValueChange = { homeQuery = it },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = TextPrimary,
                             ),
-                            cursorBrush = SolidColor(CyberMint),
+                            cursorBrush = SolidColor(ChromeBlue),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(
                                 onSearch = {
@@ -265,20 +284,54 @@ fun ZeroTraceHomeScreen(
                                 .testTag("home_search_input"),
                         )
                     }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (homeQuery.isNotBlank()) CyberMint else ObsidianSurface,
+
+                    if (homeQuery.isEmpty()) {
+                        IconButton(
+                            onClick = launchVoiceSearch,
+                            modifier = Modifier.testTag("home_voice_search_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Mic,
+                                contentDescription = "Voice search",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { homeQuery = "" },
+                            modifier = Modifier.testTag("home_clear_search_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Clear search",
+                                tint = TextMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .size(44.dp)
+                            .clip(CircleShape)
                             .clickable(enabled = homeQuery.isNotBlank()) {
                                 focusManager.clearFocus()
                                 onSubmitQuery(homeQuery)
                             }
                             .testTag("home_search_submit"),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .background(
+                                    color = if (homeQuery.isNotBlank()) CyberMint else ObsidianSurface,
+                                    shape = CircleShape,
+                                ),
+                        ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                                 contentDescription = "Search",
@@ -292,95 +345,68 @@ fun ZeroTraceHomeScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Horizontal Direct Search Category Filter Chips (All, Videos, Images, PDF, Music)
+            // Compact Category Chips Row directly below Search Bar
             SearchCategoryFilterRow(
                 selectedCategory = uiState.selectedCategory,
                 onSelectCategory = onSelectCategory,
                 tagPrefix = "home_category_chip",
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(18.dp))
 
-            // 3-Column Live Telemetry Status Strip
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            // Clean 4-Column Chrome-Style Quick Shortcuts Grid (2 rows x 4 columns)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                TelemetryCard(
+                CHROME_SHORTCUTS.chunked(4).forEach { rowItems ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        rowItems.forEach { shortcut ->
+                            ChromeShortcutTile(
+                                shortcut = shortcut,
+                                onClick = { onSubmitQuery(shortcut.url) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(22.dp))
+
+            // Compact Ephemeral Privacy Status Strip (Shield • Route • Agent)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                CompactStatusPill(
                     icon = Icons.Outlined.Shield,
-                    label = "SHIELD",
-                    value = if (uiState.isAdBlockEnabled) "${uiState.blockedCount} blk" else "Paused",
+                    label = if (uiState.isAdBlockEnabled) "${uiState.blockedCount} blk" else "Paused",
                     accent = if (uiState.isAdBlockEnabled) CyberMint else AmberSignal,
                     onClick = onToggleAdBlock,
                     modifier = Modifier.weight(1f),
                 )
-                TelemetryCard(
+                CompactStatusPill(
                     icon = Icons.Outlined.Dns,
-                    label = "ROUTE",
-                    value = uiState.routeBadge,
+                    label = uiState.routeBadge,
                     accent = IceCyan,
                     onClick = onOpenNetworkDrawer,
                     modifier = Modifier.weight(1f),
                 )
-                TelemetryCard(
+                CompactStatusPill(
                     icon = Icons.Outlined.Fingerprint,
-                    label = "AGENT",
-                    value = uiState.userAgentLabel.substringBefore(' '),
+                    label = uiState.userAgentLabel.substringBefore(' '),
                     accent = EmberCoral,
                     onClick = onRotateUserAgent,
                     modifier = Modifier.weight(1f),
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
-
-            // Quick Unfiltered Destinations
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Public,
-                    contentDescription = null,
-                    tint = TextMuted,
-                    modifier = Modifier.size(14.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "DIRECT JUMPS",
-                    style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                QUICK_TARGETS.forEach { target ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = ObsidianSurface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { onSubmitQuery(target.url) },
-                    ) {
-                        Text(
-                            text = target.label,
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                color = MaterialTheme.colorScheme.onSurface,
-                            ),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        )
-                    }
-                }
-            }
-
             if (uiState.burnCount > 0) {
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(16.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
@@ -393,7 +419,7 @@ fun ZeroTraceHomeScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "${uiState.burnCount} session wipe${if (uiState.burnCount > 1) "s" else ""} this run • 0 bytes persisted",
+                        text = "${uiState.burnCount} session wipe${if (uiState.burnCount > 1) "s" else ""} • 0 bytes persisted",
                         style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
                     )
                 }
@@ -403,43 +429,87 @@ fun ZeroTraceHomeScreen(
 }
 
 @Composable
-private fun TelemetryCard(
+private fun ChromeShortcutTile(
+    shortcut: QuickShortcut,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp)
+            .testTag("shortcut_${shortcut.label.lowercase().replace(' ', '_')}"),
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = ObsidianSurface,
+            border = BorderStroke(1.dp, shortcut.accent.copy(alpha = 0.28f)),
+            modifier = Modifier.size(48.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .background(shortcut.accent.copy(alpha = 0.14f), CircleShape),
+                ) {
+                    Text(
+                        text = shortcut.badge,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            color = shortcut.accent,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = shortcut.label,
+            style = MaterialTheme.typography.labelSmall.copy(color = TextSecondary),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun CompactStatusPill(
     icon: ImageVector,
     label: String,
-    value: String,
     accent: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         color = ObsidianSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = accent,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(15.dp),
             )
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
-                maxLines = 1,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    color = MaterialTheme.colorScheme.onSurface,
-                ),
+                style = MaterialTheme.typography.labelSmall.copy(color = TextSecondary),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

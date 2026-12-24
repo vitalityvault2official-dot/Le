@@ -20,11 +20,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.VpnKey
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -40,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -94,6 +97,7 @@ fun NetworkPrivacyDrawer(
     var proxyPort by remember(uiState.proxySettings.port) {
         mutableStateOf(uiState.proxySettings.port.toString())
     }
+    var showAboutDialog by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -396,7 +400,72 @@ fun NetworkPrivacyDrawer(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // Section 5: About D Browser
+            SectionHeader(icon = Icons.Outlined.Info, title = "ABOUT")
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                onClick = { showAboutDialog = true },
+                shape = RoundedCornerShape(14.dp),
+                color = SlateContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("about_browser_card"),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${stringResource(R.string.app_name)} (${stringResource(R.string.app_name_bn)})",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = "Zero-trace ephemeral privacy browser",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextMuted),
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Outlined.Info,
+                        contentDescription = stringResource(R.string.about_browser_title),
+                        tint = CyberMint,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
+    }
+
+    if (showAboutDialog) {
+        AlertDialog(
+            onDismissRequest = { showAboutDialog = false },
+            containerColor = ObsidianSurface,
+            title = {
+                Text(
+                    text = "${stringResource(R.string.app_name)} (${stringResource(R.string.app_name_bn)})",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.about_browser_body),
+                    style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showAboutDialog = false }) {
+                    Text(
+                        text = stringResource(R.string.close),
+                        color = CyberMint,
+                    )
+                }
+            },
+        )
     }
 }
 
