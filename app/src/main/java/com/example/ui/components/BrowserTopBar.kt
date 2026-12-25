@@ -14,12 +14,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,9 +34,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CodeOff
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NoEncryption
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
@@ -61,6 +65,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,6 +84,8 @@ import com.example.ui.theme.IceCyanDim
 import com.example.ui.theme.SlateContainer
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.VioletTor
+import com.example.ui.theme.VioletTorDim
 
 private val DirectDohOrange = Color(0xFFFB923C)
 
@@ -94,11 +101,18 @@ fun BrowserTopBar(
     routeStatus: RouteStatus,
     isDohActive: Boolean,
     isSafeModeEnabled: Boolean,
+    isTorModeActive: Boolean,
+    isTorOrbotConnected: Boolean,
+    isScriptGuardEnabled: Boolean,
+    isCurrentSiteWhitelisted: Boolean,
+    currentWebHost: String,
+    blockedScriptsCount: Long,
     tabCount: Int,
     mediaCount: Int,
     onAddressChange: (String) -> Unit,
     onSubmit: (String) -> Unit,
     onSelectCategory: (SearchCategory) -> Unit,
+    onToggleWhitelistSite: () -> Unit,
     onNetworkDotClick: () -> Unit,
     onTabBadgeClick: () -> Unit,
     onMediaBadgeClick: () -> Unit,
@@ -110,6 +124,7 @@ fun BrowserTopBar(
     val isTunnelRouted = routeStatus != RouteStatus.DIRECT
     val statusDotColor by animateColorAsState(
         targetValue = when {
+            isTorModeActive -> VioletTor
             isTunnelRouted -> CyberMint
             isDohActive -> DirectDohOrange
             else -> TextMuted
@@ -117,6 +132,7 @@ fun BrowserTopBar(
         label = "statusDotColor",
     )
     val statusLabel = when {
+        isTorModeActive -> "TOR"
         routeStatus == RouteStatus.PROXY_AND_VPN -> "VPN"
         routeStatus == RouteStatus.VPN -> "VPN"
         routeStatus == RouteStatus.PROXY -> "PRX"
@@ -138,6 +154,8 @@ fun BrowserTopBar(
     val borderColor by animateColorAsState(
         targetValue = when {
             isFocused -> MaterialTheme.colorScheme.primary
+            isTorModeActive -> VioletTor.copy(alpha = 0.65f)
+            isScriptGuardEnabled -> VioletTor.copy(alpha = 0.45f)
             isSafeModeEnabled -> CyberMint.copy(alpha = 0.55f)
             else -> MaterialTheme.colorScheme.outlineVariant
         },
@@ -281,15 +299,19 @@ fun BrowserTopBar(
 
                         if (selectedCategory != SearchCategory.ALL && !isFocused) {
                             Spacer(modifier = Modifier.width(4.dp))
+                            val isTorBadge = selectedCategory == SearchCategory.TOR
                             Surface(
                                 shape = RoundedCornerShape(5.dp),
-                                color = CyberMintDim,
-                                border = BorderStroke(0.8.dp, CyberMint.copy(alpha = 0.45f)),
+                                color = if (isTorBadge) VioletTorDim else CyberMintDim,
+                                border = BorderStroke(
+                                    0.8.dp,
+                                    (if (isTorBadge) VioletTor else CyberMint).copy(alpha = 0.45f),
+                                ),
                             ) {
                                 Text(
                                     text = selectedCategory.badgeText ?: selectedCategory.label.uppercase(),
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        color = CyberMint,
+                                        color = if (isTorBadge) VioletTor else CyberMint,
                                         fontSize = 7.sp,
                                     ),
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
@@ -424,6 +446,103 @@ fun BrowserTopBar(
                 }
             }
 
+            // Distinct Purple/Violet "TOR SHIELD ACTIVE" / Safest Mode status strip
+            AnimatedVisibility(
+                visible = isTorModeActive || isScriptGuardEnabled,
+                enter = expandVertically(tween(150)),
+                exit = shrinkVertically(tween(140)),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = VioletTorDim,
+                    border = BorderStroke(1.dp, VioletTor.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 10.dp, end = 10.dp, bottom = 6.dp)
+                        .testTag("tor_shield_top_badge"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = if (isTorModeActive) Icons.Outlined.Security else Icons.Outlined.CodeOff,
+                                contentDescription = null,
+                                tint = VioletTor,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isTorModeActive) {
+                                    stringResource(R.string.tor_shield_active)
+                                } else {
+                                    "SAFEST MODE"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = VioletTor,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp,
+                                ),
+                                maxLines = 1,
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            val subInfo = when {
+                                isTorModeActive && isTorOrbotConnected -> "• Orbot 127.0.0.1:9050"
+                                isTorModeActive -> "• DoH + Zero-JS"
+                                blockedScriptsCount > 0L -> "• $blockedScriptsCount scripts blocked"
+                                else -> "• Zero-JS Active"
+                            }
+                            Text(
+                                text = subInfo,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = TextPrimary.copy(alpha = 0.85f),
+                                    fontSize = 9.sp,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (!isHomeVisible && !isSearchResultsPage && currentWebHost.isNotEmpty()) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable(onClick = onToggleWhitelistSite)
+                                    .testTag("whitelist_site_button"),
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isCurrentSiteWhitelisted) CyberMintDim else SlateContainer,
+                                    border = BorderStroke(
+                                        width = 0.8.dp,
+                                        color = if (isCurrentSiteWhitelisted) CyberMint else VioletTor.copy(alpha = 0.55f),
+                                    ),
+                                ) {
+                                    Text(
+                                        text = if (isCurrentSiteWhitelisted) {
+                                            stringResource(R.string.site_whitelisted)
+                                        } else {
+                                            stringResource(R.string.whitelist_site)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (isCurrentSiteWhitelisted) CyberMint else VioletTor,
+                                            fontSize = 9.sp,
+                                        ),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             AnimatedVisibility(
                 visible = (isFocused && !isHomeVisible) || isSearchResultsPage,
                 enter = expandVertically(tween(150)),
@@ -438,9 +557,10 @@ fun BrowserTopBar(
             }
 
             if (isLoading) {
+                val barColor = if (isTorModeActive) VioletTor else CyberMint
                 if (loadProgress in 0.01f..0.22f) {
                     LinearProgressIndicator(
-                        color = CyberMint,
+                        color = barColor,
                         trackColor = MaterialTheme.colorScheme.outlineVariant,
                         modifier = Modifier
                             .fillMaxWidth()

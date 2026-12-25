@@ -84,6 +84,7 @@ fun NetworkPrivacyDrawer(
     onLaunchWireGuard: () -> Unit,
     onLaunchOrbot: () -> Unit,
     onToggleAdBlock: () -> Unit,
+    onToggleScriptGuard: () -> Unit,
     onToggleJavaScript: () -> Unit,
     onRotateUserAgent: () -> Unit,
 ) {
@@ -343,9 +344,23 @@ fun NetworkPrivacyDrawer(
                         onCheckedChange = { onToggleAdBlock() },
                     )
                     ToggleRow(
+                        title = stringResource(R.string.script_guard_toggle),
+                        subtitle = if (uiState.isTorModeActive) {
+                            "Locked ON in Tor Shield (${uiState.blockedScriptsCount} scripts blocked)"
+                        } else {
+                            "Blocks JS, popups & exploit scripts (${uiState.blockedScriptsCount} blocked)"
+                        },
+                        checked = uiState.effectiveScriptGuard,
+                        onCheckedChange = { onToggleScriptGuard() },
+                    )
+                    ToggleRow(
                         title = stringResource(R.string.javascript_toggle),
-                        subtitle = "Disable for maximum fingerprint resistance",
-                        checked = uiState.isJavaScriptEnabled,
+                        subtitle = if (uiState.effectiveScriptGuard && !uiState.isCurrentSiteWhitelisted) {
+                            "Disabled automatically by Safest Mode"
+                        } else {
+                            "Disable for maximum fingerprint resistance"
+                        },
+                        checked = uiState.isJavaScriptEnabled && !(uiState.effectiveScriptGuard && !uiState.isCurrentSiteWhitelisted),
                         onCheckedChange = { onToggleJavaScript() },
                     )
                     Spacer(modifier = Modifier.height(6.dp))

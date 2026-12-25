@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Search
@@ -90,6 +91,7 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VioletTor
+import com.example.ui.theme.VioletTorDim
 import com.example.ui.theme.VoidBlack
 
 private val ChromeBlue = Color(0xFF8AB4F8)
@@ -533,13 +535,24 @@ fun SearchCategoryFilterRow(
     ) {
         SearchCategory.entries.forEach { category ->
             val isSelected = category == selectedCategory
+            val isTorChip = category == SearchCategory.TOR
             val icon = when (category) {
                 SearchCategory.ALL -> Icons.Outlined.Apps
                 SearchCategory.VIDEOS -> Icons.Outlined.PlayCircle
                 SearchCategory.IMAGES -> Icons.Outlined.Image
                 SearchCategory.PDF -> Icons.Outlined.PictureAsPdf
                 SearchCategory.MUSIC -> Icons.Outlined.MusicNote
+                SearchCategory.TOR -> Icons.Outlined.Security
             }
+            val activeAccent = if (isTorChip) VioletTor else CyberMint
+            val activeBg = if (isTorChip) VioletTorDim else CyberMintDim
+            val idleBorder = if (isTorChip) {
+                VioletTor.copy(alpha = 0.38f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+            val idleText = if (isTorChip) VioletTor.copy(alpha = 0.9f) else TextSecondary
+
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -551,10 +564,10 @@ fun SearchCategoryFilterRow(
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = if (isSelected) CyberMintDim else ObsidianSurface,
+                    color = if (isSelected) activeBg else ObsidianSurface,
                     border = BorderStroke(
                         width = if (isSelected) 1.3.dp else 1.dp,
-                        color = if (isSelected) CyberMint else MaterialTheme.colorScheme.outlineVariant,
+                        color = if (isSelected) activeAccent else idleBorder,
                     ),
                     shadowElevation = if (isSelected) 6.dp else 0.dp,
                 ) {
@@ -565,14 +578,14 @@ fun SearchCategoryFilterRow(
                         Icon(
                             imageVector = icon,
                             contentDescription = null,
-                            tint = if (isSelected) CyberMint else TextSecondary,
+                            tint = if (isSelected) activeAccent else idleText,
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = category.label,
                             style = MaterialTheme.typography.labelMedium.copy(
-                                color = if (isSelected) CyberMint else TextSecondary,
+                                color = if (isSelected) activeAccent else idleText,
                             ),
                             maxLines = 1,
                         )

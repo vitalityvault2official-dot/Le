@@ -65,5 +65,12 @@
     <string name="dnt_header_label">Do Not Track (DNT: 1) &amp; GPC</string>
     <string name="storage_permission_required">Storage permission is needed on Android 8–9 to save downloads.</string>
     <string name="about_browser_title">About D Browser</string>
-    <string name="about_browser_body">D Browser (D ব্রাউজার) is a zero-trace ephemeral privacy browser with built-in meta-search, ad &amp; tracker blocking, DNS over HTTPS, SOCKS5/HTTP proxy &amp; VPN routing, and an open media sniffer.</string>
+    <string name="about_browser_body">D Browser (D ব্রাউজার) is a zero-trace ephemeral privacy browser with built-in meta-search, ad &amp; tracker blocking, DNS over HTTPS, SOCKS5/HTTP proxy &amp; VPN routing, Tor Shield mode, Safest anti-script guard, and an open media sniffer.</string>
+    <string name="tor_shield_active">TOR SHIELD ACTIVE</string>
+    <string name="script_guard_toggle">Safest Mode (Script Guard)</string>
+    <string name="orbot_not_running_banner">Orbot not detected on 127.0.0.1:9050 — using DoH + Zero-JS</string>
+    <string name="install_orbot">Install Orbot</string>
+    <string name="retry">Retry</string>
+    <string name="whitelist_site">Allow JS</string>
+    <string name="site_whitelisted">Site JS Allowed</string>
 </resources>

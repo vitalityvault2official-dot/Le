@@ -245,4 +245,91 @@ object AdBlockEngine {
         }
         return false
     }
+
+    private val cryptoMinerDomains: HashSet<String> = hashSetOf(
+        "coinhive.com",
+        "coin-hive.com",
+        "cryptoloot.pro",
+        "crypto-loot.com",
+        "minero.cc",
+        "webminepool.com",
+        "webmine.cz",
+        "monerominer.rocks",
+        "jsecoin.com",
+        "authedmine.com",
+        "miner.pr0gramm.com",
+        "ppoi.org",
+        "coinnebula.com",
+        "coinimp.com",
+        "hostingcloud.racing",
+    )
+
+    private val minerPathMarkers = listOf(
+        "coinhive",
+        "cryptonight",
+        "webminer",
+        "monero-miner",
+        "wasm-miner",
+        "miner.js",
+        "miner.min.js",
+        "keylogger",
+    )
+
+    private val scriptExtensions = listOf(
+        ".js", ".mjs", ".cjs", ".wasm",
+    )
+
+    private val dangerousExecutableExtensions = listOf(
+        ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
+        ".jse", ".wsf", ".hta", ".scr", ".sh", ".jar",
+    )
+
+    fun isCryptoMiner(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        var candidate = host
+        while (true) {
+            if (cryptoMinerDomains.contains(candidate)) return true
+            val dotIndex = candidate.indexOf('.')
+            if (dotIndex < 0 || dotIndex >= candidate.length - 1) break
+            candidate = candidate.substring(dotIndex + 1)
+        }
+        val lowerFull = url.lowercase(Locale.ROOT)
+        return minerPathMarkers.any { lowerFull.contains(it) }
+    }
+
+    fun isSuspiciousScriptOrExecutable(
+        url: String,
+        secFetchDest: String? = null,
+        acceptHeader: String? = null,
+    ): Boolean {
+        if (isCryptoMiner(url)) return true
+
+        val dest = secFetchDest?.lowercase(Locale.ROOT)?.trim().orEmpty()
+        if (dest == "script" || dest == "worker" || dest == "sharedworker" || dest == "serviceworker") {
+            return true
+        }
+
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme == "javascript" || scheme == "data" || scheme == "vbscript") {
+            return true
+        }
+        if (scheme != "http" && scheme != "https") return false
+
+        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        // Never block internal search assets or DDG privacy favicons
+        if (host == "cinder.local" || host == "icons.duckduckgo.com") return false
+
+        val path = (uri.encodedPath ?: "").lowercase(Locale.ROOT)
+        if (scriptExtensions.any { path.endsWith(it) }) return true
+        if (dangerousExecutableExtensions.any { path.endsWith(it) }) return true
+
+        val accept = acceptHeader?.lowercase(Locale.ROOT).orEmpty()
+        if (accept.contains("application/javascript") || accept.contains("text/javascript")) {
+            return true
+        }
+
+        return false
+    }
 }

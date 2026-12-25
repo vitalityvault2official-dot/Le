@@ -36,12 +36,17 @@ class PrivacyWebViewClient(
     private val context: Context,
     private val isAdBlockEnabled: () -> Boolean,
     private val isSafeModeEnabled: () -> Boolean,
+    private val isScriptGuardEnabled: () -> Boolean,
+    private val isTorModeActive: () -> Boolean,
+    private val isSiteWhitelisted: (host: String) -> Boolean,
     private val mediaSniffer: MediaSniffer,
     private val onBlockedIncrement: () -> Unit,
+    private val onScriptBlockedIncrement: () -> Unit,
     private val onPageStartedCallback: (url: String) -> Unit,
     private val onPageFinishedCallback: (url: String, title: String) -> Unit,
     private val onInternalNavigation: (url: String) -> Boolean,
     private val onExternalAppLaunched: (label: String) -> Unit,
+    private val onBlockedRedirect: (label: String) -> Unit,
     private val onSslWarning: (host: String) -> Unit,
 ) : WebViewClient() {
 
@@ -50,6 +55,9 @@ class PrivacyWebViewClient(
     // Guard against re-firing failed native app intents when falling back in WebView
     @Volatile
     private var lastFallbackUrl: String? = null
+
+    @Volatile
+    private var activePageHost: String = ""
 
     // Updated on Main thread (onPageStarted / onReceivedTitle / onPageFinished) and read safely on IO thread
     @Volatile
@@ -81,6 +89,29 @@ class PrivacyWebViewClient(
             )
         }
 
+        // Anti-Script / Anti-Exploit Shield ("Safest Mode")
+        val guardActive = isScriptGuardEnabled() && !isSiteWhitelisted(activePageHost)
+        if (guardActive) {
+            val secDest = request.requestHeaders?.get("Sec-Fetch-Dest")
+            val acceptHeader = request.requestHeaders?.get("Accept")
+            val isScriptOrExploit = AdBlockEngine.isSuspiciousScriptOrExecutable(
+                url = url,
+                secFetchDest = secDest,
+                acceptHeader = acceptHeader,
+            )
+            if (isScriptOrExploit && (!request.isForMainFrame || AdBlockEngine.isCryptoMiner(url))) {
+                onScriptBlockedIncrement()
+                return WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    204,
+                    "Blocked by Safest Mode",
+                    mapOf("X-Cinder-ScriptGuard" to "1"),
+                    ByteArrayInputStream(emptyBlockedBytes),
+                )
+            }
+        }
+
         // Pass allowed requests to MediaSniffer asynchronously (non-blocking) with active pageTitle
         if (url.startsWith("http://", ignoreCase = true) ||
             url.startsWith("https://", ignoreCase = true)
@@ -104,14 +135,24 @@ class PrivacyWebViewClient(
         }
 
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return true
+        val torActive = isTorModeActive()
+        val guardActive = torActive || (isScriptGuardEnabled() && !isSiteWhitelisted(activePageHost))
 
-        // 2. Handle intent:// URIs with browser_fallback_url support
+        // 2. Block intent:// URIs in Tor Shield / Safest Mode; otherwise handle with fallback
         if (scheme == "intent") {
+            if (guardActive) {
+                onBlockedRedirect("Blocked intent:// redirect in Safest / Tor Shield mode")
+                return true
+            }
             return handleIntentUri(view, url)
         }
 
         // 3. Handle direct native schemes (tg://, whatsapp://, mailto:, tel:)
         if (scheme in EXTERNAL_SCHEMES) {
+            if (torActive) {
+                onBlockedRedirect("Blocked external $scheme:// app launch in Tor Shield mode")
+                return true
+            }
             val launched = launchExternalIntent(uri, preferredPackages = emptyList(), label = scheme.uppercase(Locale.ROOT))
             if (!launched) {
                 onExternalAppLaunched("No app found to handle $scheme:// link")
@@ -119,19 +160,27 @@ class PrivacyWebViewClient(
             return true
         }
 
-        // 4. Disallow unsafe local schemes from untrusted web pages
+        // 4. Disallow unsafe local/script schemes from untrusted web pages
         if (scheme != "http" && scheme != "https" && scheme != "about") {
             return true
         }
 
-        // 5. Deep-link known social/video domains into their installed native apps
-        if (request.isForMainFrame && scheme.startsWith("http") && url != lastFallbackUrl) {
-            val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: ""
+        val targetHost = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: ""
+        if (torActive && request.isForMainFrame && !request.hasGesture()) {
+            val prevHost = activePageHost
+            if (prevHost.isNotEmpty() && !isSameSiteHost(prevHost, targetHost)) {
+                onBlockedRedirect("Blocked automatic redirect to $targetHost in Tor Shield mode")
+                return true
+            }
+        }
+
+        // 5. Deep-link known social/video domains into installed native apps (disabled in Tor Shield mode)
+        if (!torActive && request.isForMainFrame && scheme.startsWith("http") && url != lastFallbackUrl) {
             val currentHost = view?.url?.let {
                 runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
             }.orEmpty()
 
-            val targetApp = matchExternalAppDomain(host)
+            val targetApp = matchExternalAppDomain(targetHost)
             // Avoid hijacking internal sub-navigation inside the same web app if user fell back to WebView
             val isSameAppNavigation = targetApp != null && matchExternalAppDomain(currentHost)?.label == targetApp.label
             if (targetApp != null && !isSameAppNavigation) {
@@ -147,6 +196,10 @@ class PrivacyWebViewClient(
                 lastFallbackUrl = url
                 return false
             }
+        }
+
+        if (request.isForMainFrame && targetHost.isNotEmpty()) {
+            activePageHost = targetHost
         }
 
         // IMPORTANT: Return false for normal HTTP/HTTPS navigations so cookies, Referer,
@@ -239,10 +292,25 @@ class PrivacyWebViewClient(
         return false
     }
 
+    private fun isSameSiteHost(hostA: String, hostB: String): Boolean {
+        if (hostA.isEmpty() || hostB.isEmpty()) return true
+        val a = hostA.removePrefix("www.")
+        val b = hostB.removePrefix("www.")
+        return a == b || a.endsWith(".$b") || b.endsWith(".$a")
+    }
+
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
         currentPageTitle = ""
         if (!url.isNullOrBlank()) {
+            val parsedHost = runCatching {
+                Uri.parse(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.")
+            }.getOrNull().orEmpty()
+            if (parsedHost.isNotEmpty() && parsedHost != "cinder.local") {
+                activePageHost = parsedHost
+            } else if (url == "about:blank" || parsedHost == "cinder.local") {
+                activePageHost = ""
+            }
             onPageStartedCallback(url)
         }
     }
@@ -371,15 +439,16 @@ class PrivacyWebViewClient(
             webView: WebView,
             userAgent: String,
             javaScriptEnabled: Boolean = true,
+            scriptGuardActive: Boolean = false,
         ) {
             webView.settings.apply {
-                this.javaScriptEnabled = javaScriptEnabled
+                this.javaScriptEnabled = if (scriptGuardActive) false else javaScriptEnabled
                 javaScriptCanOpenWindowsAutomatically = false
                 setSupportMultipleWindows(false)
 
                 // Session-friendly anti-bot compatibility (wiped on Burn / onDestroy)
-                domStorageEnabled = true
-                databaseEnabled = true
+                domStorageEnabled = !scriptGuardActive
+                databaseEnabled = !scriptGuardActive
 
                 // No disk cache / no saved forms / no geolocation
                 cacheMode = WebSettings.LOAD_NO_CACHE
@@ -415,11 +484,33 @@ class PrivacyWebViewClient(
             // wipe them completely on Burn Session or app exit (onDestroy).
             val cookieManager = CookieManager.getInstance()
             cookieManager.setAcceptCookie(true)
-            cookieManager.setAcceptThirdPartyCookies(webView, true)
+            cookieManager.setAcceptThirdPartyCookies(webView, !scriptGuardActive)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 webView.importantForAutofill = WebView.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             }
+        }
+
+        @SuppressLint("SetJavaScriptEnabled")
+        fun applyScriptGuardSettings(
+            webView: WebView,
+            scriptGuardActive: Boolean,
+            userJavaScriptEnabled: Boolean,
+        ) {
+            webView.settings.apply {
+                javaScriptEnabled = if (scriptGuardActive) false else userJavaScriptEnabled
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(false)
+                allowFileAccess = false
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                domStorageEnabled = !scriptGuardActive
+                databaseEnabled = !scriptGuardActive
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, !scriptGuardActive)
         }
 
         /**

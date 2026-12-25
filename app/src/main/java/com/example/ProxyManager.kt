@@ -307,6 +307,47 @@ class ProxyManager(private val context: Context) {
         }
     }
 
+    fun openOrbotInstallPage(): Boolean {
+        val marketIntent = Intent(
+            Intent.ACTION_VIEW,
+            android.net.Uri.parse("market://details?id=$PACKAGE_ORBOT"),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val webIntent = Intent(
+            Intent.ACTION_VIEW,
+            android.net.Uri.parse("https://play.google.com/store/apps/details?id=$PACKAGE_ORBOT"),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(marketIntent)
+            true
+        } catch (_: Exception) {
+            try {
+                context.startActivity(webIntent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    fun isLocalTorSocksReachable(
+        host: String = "127.0.0.1",
+        port: Int = 9050,
+        timeoutMs: Int = 450,
+    ): Boolean {
+        return try {
+            java.net.Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /** Resets cached OkHttp client on session wipe while keeping a valid standard Chrome UA. */
     fun wipeSession() {
         synchronized(this) {

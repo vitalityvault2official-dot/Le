@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,18 +13,21 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CodeOff
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.CodeOff
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Icon
@@ -47,6 +51,8 @@ import com.example.ui.theme.IceCyan
 import com.example.ui.theme.IceCyanDim
 import com.example.ui.theme.SlateContainer
 import com.example.ui.theme.TextMuted
+import com.example.ui.theme.VioletTor
+import com.example.ui.theme.VioletTorDim
 
 @Composable
 fun BrowserBottomBar(
@@ -56,12 +62,16 @@ fun BrowserBottomBar(
     isLoading: Boolean,
     isAdBlockEnabled: Boolean,
     isSafeModeEnabled: Boolean,
+    isScriptGuardEnabled: Boolean,
+    isTorModeActive: Boolean,
     blockedCount: Long,
+    blockedScriptsCount: Long,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onReloadOrStop: () -> Unit,
     onHome: () -> Unit,
     onToggleSafeMode: () -> Unit,
+    onToggleScriptGuard: () -> Unit,
     onToggleAdBlock: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -81,6 +91,15 @@ fun BrowserBottomBar(
     val safeTint by animateColorAsState(
         targetValue = if (isSafeModeEnabled) IceCyan else TextMuted,
         label = "safeTint",
+    )
+    val scriptGuardActive = isScriptGuardEnabled || isTorModeActive
+    val scriptBg by animateColorAsState(
+        targetValue = if (scriptGuardActive) VioletTorDim else SlateContainer,
+        label = "scriptBg",
+    )
+    val scriptTint by animateColorAsState(
+        targetValue = if (scriptGuardActive) VioletTor else TextMuted,
+        label = "scriptTint",
     )
 
     Surface(
@@ -105,6 +124,7 @@ fun BrowserBottomBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(58.dp)
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 2.dp),
             ) {
                 IconButton(
@@ -180,6 +200,48 @@ fun BrowserBottomBar(
                             tint = safeTint,
                             modifier = Modifier.size(17.dp),
                         )
+                    }
+                }
+
+                // Anti-Script / Anti-Exploit Shield ("Safest Mode") Toggle
+                IconButton(
+                    onClick = onToggleScriptGuard,
+                    modifier = Modifier.testTag("script_guard_toggle_button"),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .background(scriptBg, RoundedCornerShape(9.dp)),
+                        ) {
+                            Icon(
+                                imageVector = if (scriptGuardActive) Icons.Rounded.CodeOff else Icons.Outlined.CodeOff,
+                                contentDescription = stringResource(R.string.script_guard_toggle),
+                                tint = scriptTint,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        if (scriptGuardActive && blockedScriptsCount > 0L) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 6.dp, y = (-4).dp)
+                                    .height(15.dp)
+                                    .clip(CircleShape)
+                                    .background(VioletTor)
+                                    .padding(horizontal = 3.dp),
+                            ) {
+                                Text(
+                                    text = if (blockedScriptsCount > 99) "99+" else blockedScriptsCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = MaterialTheme.colorScheme.background,
+                                        fontSize = 8.sp,
+                                    ),
+                                )
+                            }
+                        }
                     }
                 }
 

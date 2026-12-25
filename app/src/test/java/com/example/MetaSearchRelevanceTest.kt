@@ -148,6 +148,47 @@ class MetaSearchRelevanceTest {
         assertEquals("Class 10 Physics Chapter 3 PDF", results.first().title)
     }
 
+    @Test
+    fun `tor category resolves cleanly and renders DDG privacy favicons with globe fallback`() {
+        assertEquals(SearchCategory.TOR, SearchCategory.fromTag("tor"))
+        val html = engine.renderResultCardsHtml(
+            results = listOf(
+                result(
+                    title = "Tor Project | Anonymity Online",
+                    url = "https://www.torproject.org/download/",
+                    snippet = "Defend yourself against tracking and surveillance.",
+                ),
+            ),
+            category = SearchCategory.TOR,
+        )
+        assertTrue(html.contains("https://icons.duckduckgo.com/ip3/www.torproject.org.ico"))
+        assertTrue(html.contains("fav-globe"))
+        assertTrue(html.contains("loading=\"lazy\""))
+    }
+
+    @Test
+    fun `script guard blocks external scripts miners executables and exempts DDG favicons`() {
+        assertTrue(AdBlockEngine.isCryptoMiner("https://coinhive.com/lib/coinhive.min.js"))
+        assertTrue(AdBlockEngine.isSuspiciousScriptOrExecutable("https://cdn.example.com/app.js"))
+        assertTrue(AdBlockEngine.isSuspiciousScriptOrExecutable("https://cdn.example.com/payload.wasm"))
+        assertTrue(AdBlockEngine.isSuspiciousScriptOrExecutable("https://dl.example.com/installer.exe"))
+        assertTrue(
+            AdBlockEngine.isSuspiciousScriptOrExecutable(
+                url = "https://example.com/api/dynamic",
+                secFetchDest = "script",
+            ),
+        )
+        assertFalse(AdBlockEngine.isSuspiciousScriptOrExecutable("https://icons.duckduckgo.com/ip3/example.com.ico"))
+        assertFalse(AdBlockEngine.isSuspiciousScriptOrExecutable("https://cinder.local/search?q=test"))
+        assertFalse(
+            AdBlockEngine.isSuspiciousScriptOrExecutable(
+                url = "https://en.wikipedia.org/wiki/Tor_(network)",
+                secFetchDest = "document",
+                acceptHeader = "text/html",
+            ),
+        )
+    }
+
     private fun result(title: String, url: String, snippet: String): MetaSearchResult {
         return MetaSearchResult(
             title = title,

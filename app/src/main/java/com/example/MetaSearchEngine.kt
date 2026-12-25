@@ -52,6 +52,12 @@ enum class SearchCategory(
         hintText = "Search music & audio…",
         badgeText = "MUSIC",
         queryTag = "music",
+    ),
+    TOR(
+        label = "Tor",
+        hintText = "Search via Tor Shield (zero-JS)…",
+        badgeText = "TOR",
+        queryTag = "tor",
     );
 
     companion object {
@@ -353,6 +359,20 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
         )
     }
 
+    fun getAccumulatedResponse(): MetaSearchResponse {
+        return synchronized(this) {
+            MetaSearchResponse(
+                query = activeQuery,
+                category = activeCategory,
+                results = accumulatedResults.toList(),
+                engineStatuses = LinkedHashMap(lastEngineStatuses),
+                page = currentPage,
+                hasMore = (ddgHasNext || mojeekHasNext || braveHasNext || startpageHasNext || qwantHasNext || searxHasNext) &&
+                    currentPage < 15,
+            )
+        }
+    }
+
     /** Fetches page 1, 2, 3... across all enabled anonymous engines simultaneously. */
     suspend fun loadNextPage(): MetaSearchPageDelta = withContext(Dispatchers.IO) {
         val req = synchronized(this@MetaSearchEngine) {
@@ -647,7 +667,7 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
         }
 
         return when (category) {
-            SearchCategory.ALL -> strictQuery
+            SearchCategory.ALL, SearchCategory.TOR -> strictQuery
             SearchCategory.PDF -> {
                 if (clean.contains("filetype:pdf", ignoreCase = true)) strictQuery
                 else "$strictQuery filetype:pdf"
@@ -843,8 +863,8 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
         items: List<MetaSearchResult>,
         category: SearchCategory,
     ): List<MetaSearchResult> {
-        if (category == SearchCategory.ALL) {
-            // Still detect directly downloadable PDF/media links in ALL mode for the inline Download icon
+        if (category == SearchCategory.ALL || category == SearchCategory.TOR) {
+            // Still detect directly downloadable PDF/media links in ALL/TOR mode for the inline Download icon
             return items.map { item ->
                 val lower = item.url.lowercase(Locale.ROOT)
                 val isPdf = lower.endsWith(".pdf") || lower.contains(".pdf?") || lower.contains(".pdf#")
@@ -889,7 +909,7 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
                 )
             }
             SearchCategory.IMAGES -> items.map { it.copy(categoryBadge = "IMAGE") }
-            SearchCategory.ALL -> items
+            SearchCategory.ALL, SearchCategory.TOR -> items
         }
     }
 
@@ -1788,6 +1808,20 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
         }
     }
 
+    private fun extractFaviconHost(url: String): String {
+        return try {
+            URI(url).host?.trim()?.lowercase(Locale.ROOT).orEmpty().ifBlank { extractHostOnly(url) }
+        } catch (_: Exception) {
+            extractHostOnly(url)
+        }
+    }
+
+    private fun buildFaviconUrl(url: String): String {
+        val rawHost = extractFaviconHost(url)
+        val encodedHost = URLEncoder.encode(rawHost, StandardCharsets.UTF_8.name())
+        return "https://icons.duckduckgo.com/ip3/$encodedHost.ico"
+    }
+
     private fun normalizeForDedup(url: String): String {
         return url.trim()
             .removePrefix("https://")
@@ -1830,7 +1864,7 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
 
         return results.joinToString("\n") { result ->
             val host = extractHostOnly(result.url)
-            val initial = host.firstOrNull()?.uppercaseChar()?.toString() ?: "D"
+            val faviconUrl = buildFaviconUrl(result.url)
             val catBadge = result.categoryBadge?.let { badge ->
                 val cls = when (badge) {
                     "PDF" -> "cat-pdf"
@@ -1880,7 +1914,10 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
             <article class="card">
               <div class="card-top">
                 <a class="site-row" href="${escapeHtml(result.url)}">
-                  <span class="fav-dot">${escapeHtml(initial)}</span>
+                  <span class="fav-wrap" aria-hidden="true">
+                    <svg class="fav-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>
+                    <img class="fav-img" src="${escapeHtml(faviconUrl)}" loading="lazy" decoding="async" alt="" onload="this.style.background='#1E2533'" onerror="this.style.display='none'"/>
+                  </span>
                   <div class="site-text">
                     <span class="site-host">${escapeHtml(host)}</span>
                     <span class="breadcrumb">${escapeHtml(result.displayDomain)}</span>
@@ -2041,19 +2078,36 @@ class MetaSearchEngine(private val proxyManager: ProxyManager) {
               min-width: 0;
               flex: 1;
             }
-            .fav-dot {
+            .fav-wrap {
+              position: relative;
               width: 24px;
               height: 24px;
               border-radius: 50%;
               background: #1E2533;
               border: 1px solid #2E384A;
               color: #8AB4F8;
-              font-size: 11px;
-              font-weight: 700;
               display: inline-flex;
               align-items: center;
               justify-content: center;
               flex-shrink: 0;
+              overflow: hidden;
+            }
+            .fav-globe {
+              width: 13px;
+              height: 13px;
+              color: #8AB4F8;
+              opacity: 0.9;
+            }
+            .fav-img {
+              position: absolute;
+              top: 2px;
+              left: 2px;
+              width: 20px;
+              height: 20px;
+              border-radius: 5px;
+              object-fit: contain;
+              color: transparent;
+              z-index: 2;
             }
             .site-text {
               display: flex;

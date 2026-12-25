@@ -28,27 +28,42 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,6 +75,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -75,8 +92,12 @@ import com.example.ui.components.ZeroTraceHomeScreen
 import com.example.ui.theme.CinderTheme
 import com.example.ui.theme.CyberMint
 import com.example.ui.theme.EmberCoral
+import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.SlateContainerHigh
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.VioletTor
+import com.example.ui.theme.VioletTorDim
 import com.example.ui.theme.VoidBlack
 
 class MainActivity : ComponentActivity() {
@@ -183,19 +204,25 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     webView = this,
                     userAgent = viewModel.proxyManager.currentUserAgent.value,
                     javaScriptEnabled = viewModel.uiState.value.isJavaScriptEnabled,
+                    scriptGuardActive = viewModel.isEffectiveScriptGuardForCurrentTab(),
                 )
                 val privacyClient = PrivacyWebViewClient(
                     context = context,
                     isAdBlockEnabled = { viewModel.uiState.value.isAdBlockEnabled },
                     isSafeModeEnabled = { viewModel.tabManager.getTab(tab.id)?.isSafeModeEnabled ?: false },
+                    isScriptGuardEnabled = { viewModel.uiState.value.effectiveScriptGuard },
+                    isTorModeActive = { viewModel.uiState.value.isTorModeActive },
+                    isSiteWhitelisted = { host -> viewModel.isSiteWhitelisted(host) },
                     mediaSniffer = viewModel.mediaSniffer,
                     onBlockedIncrement = { viewModel.onBlockedIncrement() },
+                    onScriptBlockedIncrement = { viewModel.onScriptBlockedIncrement() },
                     onPageStartedCallback = { url -> viewModel.onTabPageStarted(tab.id, url) },
                     onPageFinishedCallback = { url, title ->
                         viewModel.onTabPageFinished(tab.id, url, title)
                     },
                     onInternalNavigation = { url -> viewModel.handleInternalNavigation(tab.id, url) },
                     onExternalAppLaunched = { msg -> viewModel.notifyMessage(msg) },
+                    onBlockedRedirect = { msg -> viewModel.notifyMessage(msg) },
                     onSslWarning = { host -> viewModel.onSslWarning(host) },
                 )
                 webViewClient = privacyClient
@@ -273,6 +300,11 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
             webViewContainer.removeAllViews()
             webViewContainer.addView(wv)
         }
+        PrivacyWebViewClient.applyScriptGuardSettings(
+            webView = wv,
+            scriptGuardActive = viewModel.isEffectiveScriptGuardForCurrentTab(),
+            userJavaScriptEnabled = viewModel.uiState.value.isJavaScriptEnabled,
+        )
         wv.onResume()
 
         if (wasRecreated && !activeTab.isHome) {
@@ -372,6 +404,15 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     viewModel.tabManager.getActiveWebView(viewModel.tabManager.activeTabId.value)
                         ?.settings?.javaScriptEnabled = command.enabled
                 }
+                is BrowserCommand.UpdateScriptGuard -> {
+                    viewModel.tabManager.getActiveWebView(viewModel.tabManager.activeTabId.value)?.let { wv ->
+                        PrivacyWebViewClient.applyScriptGuardSettings(
+                            webView = wv,
+                            scriptGuardActive = command.scriptGuardActive,
+                            userJavaScriptEnabled = command.userJsEnabled,
+                        )
+                    }
+                }
                 BrowserCommand.WipeWebViews -> {
                     webViewContainer.removeAllViews()
                     PrivacyWebViewClient.wipeWebViewSession(null, context)
@@ -426,11 +467,18 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     routeStatus = uiState.routeStatus,
                     isDohActive = uiState.isDohActive,
                     isSafeModeEnabled = uiState.isSafeModeEnabled,
+                    isTorModeActive = uiState.isTorModeActive,
+                    isTorOrbotConnected = uiState.isTorOrbotConnected,
+                    isScriptGuardEnabled = uiState.effectiveScriptGuard,
+                    isCurrentSiteWhitelisted = uiState.isCurrentSiteWhitelisted,
+                    currentWebHost = uiState.currentWebHost,
+                    blockedScriptsCount = uiState.blockedScriptsCount,
                     tabCount = tabs.size,
                     mediaCount = detectedMedia.size,
                     onAddressChange = viewModel::onAddressTextChanged,
                     onSubmit = viewModel::submitInput,
                     onSelectCategory = viewModel::selectSearchCategory,
+                    onToggleWhitelistSite = viewModel::toggleWhitelistCurrentSite,
                     onNetworkDotClick = { viewModel.setShowNetworkDrawer(true) },
                     onTabBadgeClick = { viewModel.setShowTabSwitcher(true) },
                     onMediaBadgeClick = { viewModel.setShowMediaSheet(true) },
@@ -445,12 +493,16 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                     isLoading = uiState.isLoading,
                     isAdBlockEnabled = uiState.isAdBlockEnabled,
                     isSafeModeEnabled = uiState.isSafeModeEnabled,
+                    isScriptGuardEnabled = uiState.isScriptGuardEnabled,
+                    isTorModeActive = uiState.isTorModeActive,
                     blockedCount = uiState.blockedCount,
+                    blockedScriptsCount = uiState.blockedScriptsCount,
                     onBack = viewModel::goBack,
                     onForward = viewModel::goForward,
                     onReloadOrStop = viewModel::reloadOrStop,
                     onHome = viewModel::goHome,
                     onToggleSafeMode = viewModel::toggleSafeMode,
+                    onToggleScriptGuard = viewModel::toggleScriptGuard,
                     onToggleAdBlock = viewModel::toggleAdBlock,
                     onOpenHistory = { viewModel.setShowHistoryScreen(true) },
                     onOpenSettings = { viewModel.setShowNetworkDrawer(true) },
@@ -496,6 +548,98 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
                         categoryLabel = uiState.selectedCategory.label,
                         routeBadge = uiState.routeBadge,
                     )
+                }
+
+                // Non-blocking Orbot launch/install prompt banner when port 9050 is not running
+                AnimatedVisibility(
+                    visible = uiState.showTorOrbotPrompt,
+                    enter = expandVertically(tween(160)) + fadeIn(tween(160)),
+                    exit = shrinkVertically(tween(140)) + fadeOut(tween(140)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianSurface,
+                        border = BorderStroke(1.dp, VioletTor.copy(alpha = 0.55f)),
+                        tonalElevation = 6.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Security,
+                                        contentDescription = null,
+                                        tint = VioletTor,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = stringResource(R.string.orbot_not_running_banner),
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                    )
+                                }
+                                IconButton(onClick = viewModel::dismissTorOrbotPrompt) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = stringResource(R.string.close),
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Button(
+                                    onClick = viewModel::launchOrInstallOrbot,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = VioletTor,
+                                        contentColor = VoidBlack,
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = if (uiState.isOrbotInstalled) {
+                                            stringResource(R.string.launch_orbot)
+                                        } else {
+                                            stringResource(R.string.install_orbot)
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = viewModel::retryTorOrbotConnection,
+                                    border = BorderStroke(1.dp, VioletTor.copy(alpha = 0.55f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.retry),
+                                        style = MaterialTheme.typography.labelMedium.copy(color = VioletTor),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -598,6 +742,7 @@ private fun CinderBrowserApp(viewModel: BrowserViewModel) {
             onLaunchWireGuard = viewModel::launchWireGuard,
             onLaunchOrbot = viewModel::launchOrbot,
             onToggleAdBlock = viewModel::toggleAdBlock,
+            onToggleScriptGuard = viewModel::toggleScriptGuard,
             onToggleJavaScript = viewModel::toggleJavaScript,
             onRotateUserAgent = viewModel::rotateUserAgent,
         )

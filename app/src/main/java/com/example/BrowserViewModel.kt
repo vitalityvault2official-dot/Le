@@ -1,11 +1,13 @@
 package com.example
 
 import android.app.Application
+import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +17,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.net.URLDecoder
@@ -41,7 +44,13 @@ data class BrowserUiState(
     val isAdBlockEnabled: Boolean = true,
     val isSafeModeEnabled: Boolean = false,
     val isJavaScriptEnabled: Boolean = true,
+    val isScriptGuardEnabled: Boolean = false,
+    val isTorModeActive: Boolean = false,
+    val isTorOrbotConnected: Boolean = false,
+    val showTorOrbotPrompt: Boolean = false,
+    val scriptGuardWhitelistedHosts: Set<String> = emptySet(),
     val blockedCount: Long = 0L,
+    val blockedScriptsCount: Long = 0L,
     val dohProvider: DohProvider = DohProvider.CLOUDFLARE,
     val proxySettings: ProxySettings = ProxySettings(),
     val isVpnActive: Boolean = false,
@@ -63,6 +72,19 @@ data class BrowserUiState(
     val isSearchResultsPage: Boolean
         get() = !isHomeVisible && currentUrl.startsWith(MetaSearchEngine.INTERNAL_SEARCH_PREFIX)
 
+    val effectiveScriptGuard: Boolean
+        get() = isTorModeActive || isScriptGuardEnabled
+
+    val currentWebHost: String
+        get() = runCatching {
+            val uri = Uri.parse(currentUrl)
+            val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.").orEmpty()
+            if (host == "cinder.local") "" else host
+        }.getOrDefault("")
+
+    val isCurrentSiteWhitelisted: Boolean
+        get() = currentWebHost.isNotEmpty() && currentWebHost in scriptGuardWhitelistedHosts
+
     val routeStatus: RouteStatus
         get() = when {
             proxySettings.enabled && isVpnActive -> RouteStatus.PROXY_AND_VPN
@@ -75,11 +97,13 @@ data class BrowserUiState(
         get() = dohProvider != DohProvider.SYSTEM
 
     val routeBadge: String
-        get() = when (routeStatus) {
-            RouteStatus.PROXY_AND_VPN -> "VPN + ${proxySettings.protocol.label}"
-            RouteStatus.PROXY -> "${proxySettings.protocol.label} ${proxySettings.host}:${proxySettings.port}"
-            RouteStatus.VPN -> "VPN + ${dohProvider.shortCode}"
-            RouteStatus.DIRECT -> dohProvider.shortCode
+        get() = when {
+            isTorModeActive && isTorOrbotConnected -> "TOR 9050"
+            isTorModeActive -> "TOR DoH"
+            routeStatus == RouteStatus.PROXY_AND_VPN -> "VPN + ${proxySettings.protocol.label}"
+            routeStatus == RouteStatus.PROXY -> "${proxySettings.protocol.label} ${proxySettings.host}:${proxySettings.port}"
+            routeStatus == RouteStatus.VPN -> "VPN + ${dohProvider.shortCode}"
+            else -> dohProvider.shortCode
         }
 }
 
@@ -93,6 +117,7 @@ sealed class BrowserCommand {
     data class StopLoading(val tabId: String) : BrowserCommand()
     data class UpdateUserAgent(val userAgent: String) : BrowserCommand()
     data class UpdateJavaScript(val enabled: Boolean) : BrowserCommand()
+    data class UpdateScriptGuard(val scriptGuardActive: Boolean, val userJsEnabled: Boolean) : BrowserCommand()
     data object WipeWebViews : BrowserCommand()
 }
 
@@ -136,6 +161,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _downloadRequests = MutableSharedFlow<DetectedMediaItem>(extraBufferCapacity = 8)
     val downloadRequests: SharedFlow<DetectedMediaItem> = _downloadRequests.asSharedFlow()
 
+    private var manualScriptGuardEnabled: Boolean = false
+    private var autoAppliedTorProxy: Boolean = false
+
     fun refreshNetworkAndCompanionStatus() {
         _uiState.update { state ->
             state.copy(
@@ -152,10 +180,133 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectSearchCategory(category: SearchCategory) {
         val state = _uiState.value
+        val wasTor = state.isTorModeActive
+        val isNowTor = category == SearchCategory.TOR
+
         _uiState.update { it.copy(selectedCategory = category) }
-        if (state.isSearchResultsPage && !state.isSearching && state.addressText.isNotBlank()) {
+
+        if (isNowTor && !wasTor) {
+            activateTorMode(triggerSearchAfter = state.isSearchResultsPage && !state.isSearching && state.addressText.isNotBlank(), query = state.addressText)
+        } else if (!isNowTor && wasTor) {
+            deactivateTorMode()
+            if (state.isSearchResultsPage && !state.isSearching && state.addressText.isNotBlank()) {
+                runMetaSearch(state.addressText, category)
+            }
+        } else if (state.isSearchResultsPage && !state.isSearching && state.addressText.isNotBlank()) {
             runMetaSearch(state.addressText, category)
         }
+    }
+
+    private fun activateTorMode(triggerSearchAfter: Boolean = false, query: String = "") {
+        manualScriptGuardEnabled = _uiState.value.isScriptGuardEnabled
+        _uiState.update { state ->
+            state.copy(
+                isTorModeActive = true,
+                isScriptGuardEnabled = true,
+                isOrbotInstalled = proxyManager.isPackageInstalled(ProxyManager.PACKAGE_ORBOT),
+            )
+        }
+        syncScriptGuardToWebView()
+
+        viewModelScope.launch {
+            val socksReachable = withContext(Dispatchers.IO) {
+                proxyManager.isLocalTorSocksReachable("127.0.0.1", 9050)
+            }
+            if (!_uiState.value.isTorModeActive) return@launch
+
+            if (socksReachable) {
+                proxyManager.applyProxy(ProxyProtocol.SOCKS5, "127.0.0.1", "9050") { _ ->
+                    autoAppliedTorProxy = true
+                    _uiState.update { state ->
+                        state.copy(
+                            proxySettings = proxyManager.proxySettings,
+                            isTorOrbotConnected = true,
+                            showTorOrbotPrompt = false,
+                        )
+                    }
+                    _messages.tryEmit("Tor Shield active via Orbot (127.0.0.1:9050) • Safest Mode ON")
+                }
+            } else {
+                if (autoAppliedTorProxy) {
+                    proxyManager.clearProxy()
+                    autoAppliedTorProxy = false
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        proxySettings = proxyManager.proxySettings,
+                        isTorOrbotConnected = false,
+                        showTorOrbotPrompt = true,
+                        isOrbotInstalled = proxyManager.isPackageInstalled(ProxyManager.PACKAGE_ORBOT),
+                    )
+                }
+                _messages.tryEmit("Orbot not running on port 9050 — using DoH + Zero-JS fallback")
+            }
+
+            if (triggerSearchAfter && query.isNotBlank()) {
+                runMetaSearch(query, SearchCategory.TOR)
+            }
+        }
+    }
+
+    private fun deactivateTorMode() {
+        _uiState.update { state ->
+            state.copy(
+                isTorModeActive = false,
+                isTorOrbotConnected = false,
+                showTorOrbotPrompt = false,
+                isScriptGuardEnabled = manualScriptGuardEnabled,
+            )
+        }
+        if (autoAppliedTorProxy) {
+            autoAppliedTorProxy = false
+            proxyManager.clearProxy {
+                _uiState.update { it.copy(proxySettings = proxyManager.proxySettings) }
+            }
+        }
+        syncScriptGuardToWebView()
+    }
+
+    fun retryTorOrbotConnection() {
+        if (!_uiState.value.isTorModeActive) return
+        activateTorMode(triggerSearchAfter = false)
+    }
+
+    fun dismissTorOrbotPrompt() {
+        _uiState.update { it.copy(showTorOrbotPrompt = false) }
+    }
+
+    fun launchOrInstallOrbot() {
+        val installed = proxyManager.isPackageInstalled(ProxyManager.PACKAGE_ORBOT)
+        if (installed && proxyManager.launchApp(ProxyManager.PACKAGE_ORBOT)) {
+            _messages.tryEmit("Opening Orbot — start Tor then tap Retry")
+        } else {
+            val openedStore = proxyManager.openOrbotInstallPage()
+            if (!openedStore) {
+                _messages.tryEmit("Install Orbot from Google Play or F-Droid for Tor routing")
+            }
+        }
+    }
+
+    fun isSiteWhitelisted(host: String): Boolean {
+        val normalized = host.lowercase(Locale.ROOT).removePrefix("www.")
+        return normalized.isNotEmpty() && normalized in _uiState.value.scriptGuardWhitelistedHosts
+    }
+
+    fun isEffectiveScriptGuardForCurrentTab(): Boolean {
+        val state = _uiState.value
+        if (!state.effectiveScriptGuard) return false
+        return !state.isCurrentSiteWhitelisted
+    }
+
+    private fun syncScriptGuardToWebView() {
+        val state = _uiState.value
+        val activeForPage = state.effectiveScriptGuard && !state.isCurrentSiteWhitelisted
+        _commands.tryEmit(
+            BrowserCommand.UpdateScriptGuard(
+                scriptGuardActive = activeForPage,
+                userJsEnabled = state.isJavaScriptEnabled,
+            ),
+        )
     }
 
     fun submitInput(rawInput: String) {
@@ -165,8 +316,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             is NavigationTarget.DirectUrl -> navigateToUrl(target.url)
             is NavigationTarget.SearchQuery -> {
                 val category = target.category ?: _uiState.value.selectedCategory
+                val enteringTor = category == SearchCategory.TOR && !_uiState.value.isTorModeActive
                 _uiState.update { it.copy(selectedCategory = category) }
-                runMetaSearch(target.query, category)
+                if (enteringTor) {
+                    activateTorMode(triggerSearchAfter = true, query = target.query)
+                } else {
+                    runMetaSearch(target.query, category)
+                }
             }
         }
     }
@@ -275,18 +431,33 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             val delta = metaSearchEngine.loadNextPage()
-            val newCardsHtml = metaSearchEngine.renderResultCardsHtml(delta.newResults, delta.category)
-            val newChipsHtml = metaSearchEngine.renderStatusChipsHtml(
-                delta.engineStatuses,
-                delta.totalResults,
-                delta.pageLoaded,
-            )
+            val state = _uiState.value
+            val jsDisabled = state.effectiveScriptGuard || !state.isJavaScriptEnabled
 
-            val jsCards = JSONObject.quote(newCardsHtml)
-            val jsChips = JSONObject.quote(newChipsHtml)
-            val jsHasMore = if (delta.hasMore) "true" else "false"
-            val script = "if (window.__cinderAppendResults) { window.__cinderAppendResults($jsCards, $jsChips, $jsHasMore); }"
-            _commands.tryEmit(BrowserCommand.EvaluateJs(tabId, script))
+            if (jsDisabled) {
+                val accumulated = metaSearchEngine.getAccumulatedResponse()
+                val html = metaSearchEngine.renderResultsHtml(accumulated, state.routeBadge)
+                _commands.tryEmit(
+                    BrowserCommand.LoadHtml(
+                        tabId = tabId,
+                        baseUrl = "https://cinder.local/search",
+                        html = html,
+                    ),
+                )
+            } else {
+                val newCardsHtml = metaSearchEngine.renderResultCardsHtml(delta.newResults, delta.category)
+                val newChipsHtml = metaSearchEngine.renderStatusChipsHtml(
+                    delta.engineStatuses,
+                    delta.totalResults,
+                    delta.pageLoaded,
+                )
+
+                val jsCards = JSONObject.quote(newCardsHtml)
+                val jsChips = JSONObject.quote(newChipsHtml)
+                val jsHasMore = if (delta.hasMore) "true" else "false"
+                val script = "if (window.__cinderAppendResults) { window.__cinderAppendResults($jsCards, $jsChips, $jsHasMore); }"
+                _commands.tryEmit(BrowserCommand.EvaluateJs(tabId, script))
+            }
 
             _uiState.update {
                 it.copy(
@@ -444,6 +615,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(blockedCount = AdBlockEngine.blockedCount) }
     }
 
+    fun onScriptBlockedIncrement() {
+        _uiState.update { it.copy(blockedScriptsCount = it.blockedScriptsCount + 1L) }
+    }
+
     fun onTabPageStarted(tabId: String, url: String) {
         if (url == "about:blank" || url.startsWith("https://cinder.local")) return
         tabManager.updateTabMetadata(tabId = tabId, url = url, touchTime = true)
@@ -457,6 +632,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     isLoading = true,
                 )
             }
+            syncScriptGuardToWebView()
         }
     }
 
@@ -549,7 +725,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             SearchCategory.IMAGES -> "jpg"
             SearchCategory.VIDEOS -> "mp4"
             SearchCategory.MUSIC -> "mp3"
-            SearchCategory.ALL -> "bin"
+            SearchCategory.ALL, SearchCategory.TOR -> "bin"
         }
         val ext = detectedExt ?: fallbackExt
         val isAudio = ext in MediaSniffer.AUDIO_EXTENSIONS || _uiState.value.selectedCategory == SearchCategory.MUSIC
@@ -640,11 +816,53 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleJavaScript() {
-        val next = !_uiState.value.isJavaScriptEnabled
+        val state = _uiState.value
+        if (state.effectiveScriptGuard && !state.isCurrentSiteWhitelisted) {
+            _messages.tryEmit("Safest Mode is locking JavaScript OFF — disable Safest Mode or whitelist site")
+            return
+        }
+        val next = !state.isJavaScriptEnabled
         _uiState.update { it.copy(isJavaScriptEnabled = next) }
         _commands.tryEmit(BrowserCommand.UpdateJavaScript(next))
         _messages.tryEmit(
             if (next) "JavaScript enabled (CAPTCHA compatible)" else "JavaScript disabled",
+        )
+    }
+
+    fun toggleScriptGuard() {
+        val state = _uiState.value
+        if (state.isTorModeActive) {
+            _messages.tryEmit("Safest Mode stays active in Tor Shield (use Allow JS to whitelist a site)")
+            return
+        }
+        val next = !state.isScriptGuardEnabled
+        manualScriptGuardEnabled = next
+        _uiState.update { it.copy(isScriptGuardEnabled = next) }
+        syncScriptGuardToWebView()
+        if (!state.isHomeVisible && !state.isSearchResultsPage) {
+            _commands.tryEmit(BrowserCommand.Reload(tabManager.activeTabId.value))
+        }
+        _messages.tryEmit(
+            if (next) "Safest Mode ON — JS, popups & exploit scripts blocked"
+            else "Safest Mode OFF",
+        )
+    }
+
+    fun toggleWhitelistCurrentSite() {
+        val state = _uiState.value
+        val host = state.currentWebHost
+        if (host.isEmpty()) return
+        val updated = if (host in state.scriptGuardWhitelistedHosts) {
+            state.scriptGuardWhitelistedHosts - host
+        } else {
+            state.scriptGuardWhitelistedHosts + host
+        }
+        _uiState.update { it.copy(scriptGuardWhitelistedHosts = updated) }
+        syncScriptGuardToWebView()
+        _commands.tryEmit(BrowserCommand.Reload(tabManager.activeTabId.value))
+        _messages.tryEmit(
+            if (host in updated) "Scripts temporarily allowed for $host"
+            else "Safest Mode re-locked for $host",
         )
     }
 
@@ -767,8 +985,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             metaSearchEngine.clearSession()
             AdBlockEngine.resetCounter()
             proxyManager.wipeSession()
+            manualScriptGuardEnabled = false
+            if (autoAppliedTorProxy) {
+                autoAppliedTorProxy = false
+                proxyManager.clearProxy()
+            }
             val resetUa = proxyManager.currentUserAgent
             _commands.tryEmit(BrowserCommand.UpdateUserAgent(resetUa.value))
+            _commands.tryEmit(
+                BrowserCommand.UpdateScriptGuard(
+                    scriptGuardActive = false,
+                    userJsEnabled = _uiState.value.isJavaScriptEnabled,
+                ),
+            )
 
             delay(380L)
 
@@ -786,7 +1015,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     canGoBack = false,
                     canGoForward = false,
                     isSafeModeEnabled = false,
+                    isScriptGuardEnabled = false,
+                    isTorModeActive = false,
+                    isTorOrbotConnected = false,
+                    showTorOrbotPrompt = false,
+                    scriptGuardWhitelistedHosts = emptySet(),
                     blockedCount = 0L,
+                    blockedScriptsCount = 0L,
+                    proxySettings = proxyManager.proxySettings,
                     userAgentLabel = resetUa.label,
                     userAgentValue = resetUa.value,
                     selectedCategory = SearchCategory.ALL,
